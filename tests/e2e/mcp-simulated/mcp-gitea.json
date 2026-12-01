@@ -1,0 +1,90 @@
+{
+  "initialize": {
+    "status": 200,
+    "headers": {
+      "cache-control": "no-cache",
+      "connection": "keep-alive",
+      "content-length": "169",
+      "content-type": "text/event-stream",
+      "date": "Mon, 02 Nov 2026 13:42:49 GMT"
+    },
+    "body": "event: message\ndata: {\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"mcp-gitea\",\"version\":\"1.0.0\"}},\"jsonrpc\":\"2.0\",\"id\":0}\n\n"
+  },
+  "initialize_unknown_version": {
+    "status": 200,
+    "headers": {
+      "cache-control": "no-cache",
+      "connection": "keep-alive",
+      "content-length": "169",
+      "content-type": "text/event-stream",
+      "date": "Mon, 02 Nov 2026 13:42:49 GMT"
+    },
+    "body": "event: message\ndata: {\"result\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"mcp-gitea\",\"version\":\"1.0.0\"}},\"jsonrpc\":\"2.0\",\"id\":0}\n\n"
+  },
+  "initialized": {
+    "status": 202,
+    "headers": {
+      "connection": "keep-alive",
+      "content-type": "text/plain; charset=UTF-8",
+      "date": "Mon, 02 Nov 2026 13:42:49 GMT",
+      "keep-alive": "timeout=5",
+      "transfer-encoding": "chunked"
+    },
+    "body": ""
+  },
+  "tools_list": {
+    "status": 200,
+    "headers": {
+      "cache-control": "no-cache",
+      "connection": "keep-alive",
+      "content-length": "3920",
+      "content-type": "text/event-stream",
+      "date": "Mon, 02 Nov 2026 13:42:49 GMT"
+    },
+    "body": "event: message\ndata: {\"result\":{\"tools\":[{\"name\":\"gitea_rest_list_operations\",\"description\":\"List allowlisted Gitea REST operations and the matching MCP tool family.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"family\":{\"type\":\"string\",\"enum\":[\"gitea_rest_misc\",\"gitea_issues_rest\",\"gitea_notifications_rest\",\"gitea_organizations_rest\",\"gitea_repositories_rest\",\"gitea_pull_requests_rest\",\"gitea_users_rest\"]},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":100},\"offset\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":10000}},\"additionalProperties\":false}},{\"name\":\"gitea_issues_rest\",\"description\":\"Gitea issue APIs including issue CRUD, comments, labels, and milestones.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"operationId\":{\"type\":\"string\",\"description\":\"Gitea API operationId for the selected tool family\"},\"parameters\":{\"type\":\"object\",\"description\":\"Arguments for the selected operation (route and query/body fields)\",\"additionalProperties\":true}},\"required\":[\"operationId\"],\"additionalProperties\":false}},{\"name\":\"gitea_pull_requests_rest\",\"description\":\"Gitea pull request APIs including PR metadata, reviews, comments, and merge operations.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"operationId\":{\"type\":\"string\",\"description\":\"Gitea API operationId for the selected tool family\"},\"parameters\":{\"type\":\"object\",\"description\":\"Arguments for the selected operation (route and query/body fields)\",\"additionalProperties\":true}},\"required\":[\"operationId\"],\"additionalProperties\":false}},{\"name\":\"gitea_repositories_rest\",\"description\":\"Gitea repository APIs including repo metadata, contents, branches, tags, releases, and collaborators.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"operationId\":{\"type\":\"string\",\"description\":\"Gitea API operationId for the selected tool family\"},\"parameters\":{\"type\":\"object\",\"description\":\"Arguments for the selected operation (route and query/body fields)\",\"additionalProperties\":true}},\"required\":[\"operationId\"],\"additionalProperties\":false}},{\"name\":\"gitea_users_rest\",\"description\":\"Gitea user APIs including user profile, followers, keys, tokens, and starred repositories.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"operationId\":{\"type\":\"string\",\"description\":\"Gitea API operationId for the selected tool family\"},\"parameters\":{\"type\":\"object\",\"description\":\"Arguments for the selected operation (route and query/body fields)\",\"additionalProperties\":true}},\"required\":[\"operationId\"],\"additionalProperties\":false}},{\"name\":\"gitea_organizations_rest\",\"description\":\"Gitea organization APIs including org metadata, members, teams, and repositories.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"operationId\":{\"type\":\"string\",\"description\":\"Gitea API operationId for the selected tool family\"},\"parameters\":{\"type\":\"object\",\"description\":\"Arguments for the selected operation (route and query/body fields)\",\"additionalProperties\":true}},\"required\":[\"operationId\"],\"additionalProperties\":false}},{\"name\":\"gitea_notifications_rest\",\"description\":\"Gitea notification APIs for listing and managing user and repository notifications.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"operationId\":{\"type\":\"string\",\"description\":\"Gitea API operationId for the selected tool family\"},\"parameters\":{\"type\":\"object\",\"description\":\"Arguments for the selected operation (route and query/body fields)\",\"additionalProperties\":true}},\"required\":[\"operationId\"],\"additionalProperties\":false}},{\"name\":\"gitea_rest_misc\",\"description\":\"All remaining Gitea REST APIs not covered by the dedicated family tools.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"operationId\":{\"type\":\"string\",\"description\":\"Gitea API operationId for the selected tool family\"},\"parameters\":{\"type\":\"object\",\"description\":\"Arguments for the selected operation (route and query/body fields)\",\"additionalProperties\":true}},\"required\":[\"operationId\"],\"additionalProperties\":false}}]},\"jsonrpc\":\"2.0\",\"id\":1}\n\n"
+  },
+  "get": {
+    "status": 200,
+    "headers": {
+      "cache-control": "no-cache, no-transform",
+      "connection": "keep-alive",
+      "content-type": "text/event-stream",
+      "date": "Mon, 02 Nov 2026 13:42:49 GMT",
+      "transfer-encoding": "chunked"
+    },
+    "error": "TimeoutError: The operation was aborted due to timeout"
+  },
+  "delete": {
+    "status": 200,
+    "headers": {
+      "connection": "keep-alive",
+      "content-type": "text/plain; charset=UTF-8",
+      "date": "Mon, 02 Nov 2026 13:42:54 GMT",
+      "keep-alive": "timeout=5",
+      "transfer-encoding": "chunked"
+    },
+    "body": ""
+  },
+  "other_path": {
+    "status": 404,
+    "headers": {
+      "connection": "keep-alive",
+      "content-type": "application/json",
+      "date": "Mon, 02 Nov 2026 13:42:54 GMT",
+      "keep-alive": "timeout=5",
+      "transfer-encoding": "chunked"
+    },
+    "body": "{\"error\":\"not_found\",\"message\":\"Unknown endpoint\"}"
+  },
+  "healthz": {
+    "status": 200,
+    "headers": {
+      "connection": "keep-alive",
+      "content-type": "application/json",
+      "date": "Mon, 02 Nov 2026 13:42:54 GMT",
+      "keep-alive": "timeout=5",
+      "transfer-encoding": "chunked"
+    },
+    "body": "{\"ok\":true,\"status\":\"degraded\",\"giteaTokenConfigured\":false,\"message\":\"Gitea token is not configured. Only read-only operations (GET/HEAD) are available. Set GITEA_TOKEN on the server to enable full functionality.\"}"
+  }
+}

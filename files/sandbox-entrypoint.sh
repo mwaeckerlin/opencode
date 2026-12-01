@@ -29,10 +29,11 @@ fi
 
 # the web interface by default; through the front process, which checks the
 # values, below OPENCODE_BASE_PATH, with the link to
-# LITELLM_SUBSCRIPTION_LOGIN_URL and with the alert relay of
-# OPENCODE_ALERT_TOKEN_SHA256; any other opencode command, and --print-config,
-# when given
-if [[ $# -eq 0 && -n "${OPENCODE_BASE_PATH:-}${LITELLM_SUBSCRIPTION_LOGIN_URL:-}${OPENCODE_ALERT_TOKEN_SHA256:-}" ]]; then
+# LITELLM_SUBSCRIPTION_LOGIN_URL, with the alert relay of
+# OPENCODE_ALERT_TOKEN_SHA256, OPENCODE_ALERT_PORT and OPENCODE_ALERT_HOST, and
+# on the addresses of OPENCODE_LISTEN_HOST; any other opencode command, and
+# --print-config, when given
+if [[ $# -eq 0 && -n "${OPENCODE_BASE_PATH:-}${LITELLM_SUBSCRIPTION_LOGIN_URL:-}${OPENCODE_ALERT_TOKEN_SHA256:-}${OPENCODE_ALERT_PORT:-}${OPENCODE_ALERT_HOST:-}${OPENCODE_LISTEN_HOST:-}" ]]; then
     exec /usr/bin/node /usr/local/lib/opencode-base-path/serve.mjs
 fi
 if [[ $# -eq 0 ]]; then

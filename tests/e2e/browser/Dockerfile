@@ -4,6 +4,8 @@ FROM python:slim
 ENV PLAYWRIGHT_BROWSERS_PATH=/opt/playwright
 ENV PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/opt/venv/bin
 WORKDIR /tests
+# the Node.js of the Playwright driver links libatomic, which python:slim lacks
+RUN apt-get update && apt-get install -y --no-install-recommends libatomic1 && rm -rf /var/lib/apt/lists/*
 RUN python -m venv /opt/venv
 RUN /opt/venv/bin/pip install --no-cache-dir --upgrade pip
 COPY requirements.txt ./

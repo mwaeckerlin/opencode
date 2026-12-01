@@ -7,6 +7,9 @@ from playwright.sync_api import Page
 
 from conftest import AUTH, PREFIX, ROOT_ABSOLUTE_URLS, ROOT_URL, own, record, settled
 
+# the pages of this module open in Chromium
+ENGINES = ["chromium"]
+
 
 def test_the_page_names_its_files_at_the_root():
     html = requests.get(ROOT_URL + "/", auth=AUTH, timeout=10).text

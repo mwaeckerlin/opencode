@@ -9,6 +9,9 @@ from playwright.sync_api import Page
 
 from conftest import APP, AUTH, PREFIX, PROXY_URL, ROOT_ABSOLUTE_URLS, ROOT_URL, below, own, outside, record, settled
 
+# the pages of this module open in Chromium
+ENGINES = ["chromium"]
+
 
 def test_bare_base_path_redirects_to_its_slash_form():
     for request, location in ((PREFIX, PREFIX + "/"), (PREFIX + "?x=%2F", PREFIX + "/?x=%2F")):

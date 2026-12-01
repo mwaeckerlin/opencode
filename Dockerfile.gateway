@@ -2,9 +2,14 @@
 # without dependencies on the headless Node.js base, see gateway/gateway.mjs.
 FROM mwaeckerlin/nodejs AS gateway
 ENV CONTAINERNAME="opencode-gateway" \
-    OPENCODE_GATEWAY_PORT="8080"
+    OPENCODE_GATEWAY_PORT="8080" \
+    OPENCODE_GATEWAY_LISTEN_HOST="" \
+    OPENCODE_LISTEN_TIMEOUT="120"
 EXPOSE 8080
-COPY gateway/gateway.mjs /app/gateway.mjs
+COPY gateway/gateway.mjs lib/listen-addresses.mjs /app/
+# maps #listen-addresses to the file beside it, as package.json does in the
+# project
+COPY files/image-package.json /app/package.json
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
   CMD ["/usr/bin/node", "/app/gateway.mjs", "--health"]
 CMD ["/app/gateway.mjs"]

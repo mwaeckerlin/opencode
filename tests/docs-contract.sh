@@ -64,6 +64,26 @@ if [[ -f FEATURES.md && -f TESTS.md ]]; then
     fi
 fi
 
+# the OIDC example of the README is the configuration tests/run-oidc-e2e.sh
+# runs: the FORWARD and OIDC_AUTH entries of the section and of its stack are
+# the same, with the sandbox of the stack as target, both alert relays are
+# exempted, and the section warns about port 4096
+_entries() { grep -E '^ *[a-z.]+\.example\.com(/[a-z/]*)? +[^ ]+$' | tr -s ' ' | sed -E 's/^ //; s/ [a-z-]+:4096/ :4096/' | sort; }
+OIDC_SECTION=$(awk '/^### OIDC Sign-In$/ { inside = 1; next } /^##/ { inside = 0 } inside' README.md)
+OIDC_ENTRIES=$(_entries <<< "${OIDC_SECTION}")
+TESTED=$(_entries < tests/e2e-oidc/docker-compose.yml)
+if [[ -z "${OIDC_SECTION}" ]]; then
+    _fail "readme_oidc_example_is_the_tested_one" "README.md has no section «### OIDC Sign-In»"
+elif [[ "${OIDC_ENTRIES}" != "${TESTED}" ]]; then
+    _fail "readme_oidc_example_is_the_tested_one" "the README names «$(paste -sd ';' <<< "${OIDC_ENTRIES}")», tests/e2e-oidc/docker-compose.yml «$(paste -sd ';' <<< "${TESTED}")»"
+elif ! grep -qx "opencode.example.com/alert off" <<< "${OIDC_ENTRIES}" || ! grep -qx "swarm.example.com/opencode/alert off" <<< "${OIDC_ENTRIES}"; then
+    _fail "readme_oidc_example_is_the_tested_one" "the example does not exempt the alert relay at the root and below the base path"
+elif ! grep -q '^\*\*Warning:\*\* without the server password, whoever reaches port 4096' <<< "${OIDC_SECTION}"; then
+    _fail "readme_oidc_example_is_the_tested_one" "the section does not warn that port 4096 is reachable only through the reverse proxy"
+else
+    _pass "readme_oidc_example_is_the_tested_one"
+fi
+
 SKIPS=$(grep -rnE '\bskip:|\btodo:|\.(skip|todo|only)\(|pytest\.skip|mark\.(skip|skipif|xfail)' gateway base-path plugin tests --include='*.test.mjs' --include='*.sh' --include='*.py' 2>/dev/null | grep -v 'tests/docs-contract.sh')
 if [[ -n "${SKIPS}" ]]; then
     _fail "no_skipped_tests" "skip/todo markers found: ${SKIPS}"

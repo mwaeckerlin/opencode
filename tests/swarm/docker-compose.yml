@@ -1,0 +1,32 @@
+# Swarm stack of tests/run-swarm.sh: a Docker daemon of its own, in which the
+# script starts a single node Swarm with the image mwaeckerlin/opencode:sandbox
+# that it hands over from the daemon of the host. A Swarm resolves the name of
+# a service and its alias to the virtual address of the service, which no
+# container holds, and OPENCODE_LISTEN_HOST has to work there as well.
+#
+# The daemon serves this test alone, holds no secret and publishes no port.
+name: opencode-swarm
+
+services:
+  dind:
+    image: docker:dind
+    # privileged and root, the one exception of this project: a Swarm with an
+    # overlay network needs network namespaces, VXLAN and iptables of its own.
+    # Without --privileged only Sysbox carries that, with
+    # mwaeckerlin/dockindock:sysbox, and this host has no Sysbox, measured on
+    # 2026-11-03: `docker run --rm --runtime=sysbox-runc alpine:latest …`
+    # answered «unknown or invalid runtime name: sysbox-runc»
+    privileged: true
+    environment:
+      # the daemon answers on its socket inside the container alone, without TLS
+      DOCKER_TLS_CERTDIR: ""
+    healthcheck:
+      test: ["CMD", "docker", "info"]
+      interval: 2s
+      timeout: 10s
+      retries: 60
+    volumes:
+      - docker:/var/lib/docker
+
+volumes:
+  docker:

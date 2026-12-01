@@ -1,21 +1,24 @@
 #!/usr/bin/env bash
-# End to end: OpenCode in the sandbox calls the model and the memory through the
-# gateway, which adds the keys; the sandbox holds no key and reaches nothing
-# but the gateway. The same image serves below the base path /opencode behind
+# End to end: OpenCode in the sandbox calls the model, the memory and the MCP
+# servers of GitHub and Gitea through the gateway, which adds the keys; the
+# sandbox holds no key and reaches nothing but the gateway. The same image serves below the base path /opencode behind
 # Traefik without StripPrefix, and Chromium checks it there and at the root.
 # A third sandbox at the root carries the login link, takes alerts of a real
 # Alertmanager and a real Grafana into its alert session, and posts the login
 # link when a subscription model fails at a simulated OpenAI.
 #
-# Usage: tests/run-e2e.sh   (after `npm run build`; needs mwaeckerlin/hindsight)
+# Usage: tests/run-e2e.sh   (after `npm run build`; needs mwaeckerlin/hindsight
+#                            and mwaeckerlin/mcp-github)
 
 set -uo pipefail
 # the default webhook payload of the Grafana documentation
 GRAFANA_ALERT=$(< "$(dirname "$(dirname "$0")")/base-path/fixtures/grafana-webhook.json")
+source "$(dirname "$0")/e2e-common.sh"
 cd "$(dirname "$0")/e2e"
 
 export OPENCODE_E2E_LITELLM_KEY="e2e-litellm-key-of-the-test-stack"
 export OPENCODE_E2E_HINDSIGHT_KEY="e2e-hindsight-key-of-the-test-stack"
+export OPENCODE_E2E_MCP_GITHUB_TOKEN="e2e-mcp-github-token-of-the-test-stack"
 export OPENCODE_E2E_SERVER_PASSWORD="e2e-server-password-of-the-test-stack"
 # Alertmanager and Grafana hold the token, the sandboxes only its digest
 export OPENCODE_E2E_ALERT_TOKEN="e2e-alert-token-of-the-test-stack"
@@ -31,23 +34,21 @@ FAIL=0
 _pass() { PASS=$((PASS + 1)); echo "  PASS  $1"; }
 _fail() { FAIL=$((FAIL + 1)); echo "  FAIL  $1: $2"; }
 
+# --keep leaves the stack running at the end; --reuse starts from a stack a
+# run with --keep left, and `up -d` replaces only the containers whose image
+# changed since, so the services that did not change keep running
+KEEP=""
+REUSE=""
+for argument in "$@"; do
+    case "${argument}" in
+        --keep) KEEP=1 ;;
+        --reuse) REUSE=1 ;;
+        *) echo "usage: tests/run-e2e.sh [--keep] [--reuse]" >&2; exit 2 ;;
+    esac
+done
 cleanup() { "${COMPOSE[@]}" down -v --remove-orphans > /dev/null 2>&1; }
-trap cleanup EXIT
-cleanup
-
-wait_healthy() {
-    local service="$1" id
-    id=$("${COMPOSE[@]}" ps -q "${service}")
-    for _ in $(seq 1 120); do
-        case "$(docker inspect --format '{{if .State.Health}}{{.State.Health.Status}}{{else}}running{{end}}' "${id}" 2>/dev/null)" in
-            healthy|running) return 0 ;;
-            unhealthy) break ;;
-        esac
-        sleep 5
-    done
-    "${COMPOSE[@]}" logs --tail 60 "${service}"
-    return 1
-}
+[[ -n "${KEEP}" ]] || trap cleanup EXIT
+[[ -n "${REUSE}" ]] || cleanup
 
 # LiteLLM has no health check of its own; its readiness endpoint answers once
 # the configuration is loaded
@@ -64,11 +65,13 @@ wait_litellm() {
 }
 
 echo "==> OpenCode end to end"
-"${COMPOSE[@]}" build proxy browser || exit 1
-"${COMPOSE[@]}" up -d litellm openai-simulated hindsight opencode-gateway opencode-sandbox opencode-base-path opencode-subscription proxy alertmanager grafana || exit 1
+"${COMPOSE[@]}" build proxy browser mcp-gitea-simulated || exit 1
+"${COMPOSE[@]}" up -d litellm openai-simulated hindsight mcp-github mcp-gitea-simulated opencode-gateway opencode-sandbox opencode-base-path opencode-subscription opencode-isolated opencode-vip proxy alertmanager grafana \
+    agent-client alert-sender delegating-agent browser || exit 1
 wait_healthy hindsight || { _fail "hindsight_healthy" "see log"; exit 1; }
 wait_healthy opencode-gateway || { _fail "gateway_healthy" "see log"; exit 1; }
 wait_litellm || { _fail "litellm_ready" "see log"; exit 1; }
+wait_healthy mcp-github || _fail "mcp_github_healthy" "see log"
 wait_healthy opencode-sandbox && _pass "sandbox_web_interface_healthy" || _fail "sandbox_web_interface_healthy" "port 4096 does not answer"
 
 SANDBOX=$("${COMPOSE[@]}" ps -q opencode-sandbox)
@@ -84,15 +87,15 @@ STATUS=$(docker exec "${SANDBOX}" curl -s -m 10 -o /dev/null -w '%{http_code}' h
 
 # an agent that delegates development attaches to the central server, and the
 # model starts working on the task; without the password it is refused
-ATTACHED=$("${COMPOSE[@]}" run --rm -e OPENCODE_SERVER_PASSWORD="${OPENCODE_E2E_SERVER_PASSWORD}" delegating-agent \
-    run --attach http://opencode-sandbox:4096 --model litellm/test-model "Say hello" 2>&1)
+ATTACHED=$("${COMPOSE[@]}" exec -T -e OPENCODE_SERVER_PASSWORD="${OPENCODE_E2E_SERVER_PASSWORD}" delegating-agent \
+    /usr/local/bin/opencode run --attach http://opencode-sandbox:4096 --model litellm/test-model "Say hello" 2>&1)
 if grep -q "> build · test-model" <<< "${ATTACHED}"; then
     _pass "delegating_agent_attaches"
 else
     _fail "delegating_agent_attaches" "$(tail -n 20 <<< "${ATTACHED}")"
 fi
-REFUSED=$("${COMPOSE[@]}" run --rm delegating-agent \
-    run --attach http://opencode-sandbox:4096 --model litellm/test-model "Say hello" 2>&1)
+REFUSED=$("${COMPOSE[@]}" exec -T delegating-agent \
+    /usr/local/bin/opencode run --attach http://opencode-sandbox:4096 --model litellm/test-model "Say hello" 2>&1)
 if grep -q "test-model" <<< "${REFUSED}"; then
     _fail "delegation_refused_without_password" "the server took the task without the password"
 else
@@ -101,8 +104,8 @@ fi
 
 # the answer comes back through the server API: one session, one message, and
 # the response carries the text of the model
-ANSWER=$("${COMPOSE[@]}" run --rm --entrypoint /bin/sh -e OPENCODE_SERVER_PASSWORD="${OPENCODE_E2E_SERVER_PASSWORD}" \
-    delegating-agent -c '
+ANSWER=$("${COMPOSE[@]}" exec -T -e OPENCODE_SERVER_PASSWORD="${OPENCODE_E2E_SERVER_PASSWORD}" \
+    delegating-agent /bin/sh -c '
         server=http://opencode-sandbox:4096
         auth="opencode:${OPENCODE_SERVER_PASSWORD}"
         session=$(curl -fsS -m 30 -u "${auth}" -X POST -H "Content-Type: application/json" -d "{}" "${server}/session" | jq -r .id) || exit 1
@@ -123,6 +126,17 @@ else
     _fail "prompt_answered_through_gateway" "$(tail -n 20 <<< "${ANSWER}")"
 fi
 
+# OpenCode offers the models of LiteLLM alone, none of its own such as those of
+# OpenCode Zen, whose calls would leave the sandbox past the gateway; a line of
+# the list is <provider>/<model>, other lines are no model
+MODELS=$(docker exec "${SANDBOX}" /entrypoint.sh models 2>&1)
+LISTED=$(grep -E "^[^ /]+/[^ ]+$" <<< "${MODELS}")
+if grep -qx "litellm/test-model" <<< "${LISTED}" && ! grep -qv "^litellm/" <<< "${LISTED}"; then
+    _pass "models_of_litellm_alone"
+else
+    _fail "models_of_litellm_alone" "$(head -n 20 <<< "${MODELS}")"
+fi
+
 # both memory banks are connected MCP servers
 MCP=$(docker exec "${SANDBOX}" /entrypoint.sh mcp list 2>&1)
 for server in hindsight-shared hindsight-own; do
@@ -133,10 +147,91 @@ for server in hindsight-shared hindsight-own; do
     fi
 done
 
-# the sandbox holds no key: not in its environment, not in its configuration,
-# not in any file it can read outside the workspace
-for name in litellm hindsight; do
-    [[ "${name}" == litellm ]] && key="${OPENCODE_E2E_LITELLM_KEY}" || key="${OPENCODE_E2E_HINDSIGHT_KEY}"
+# the MCP servers of GitHub and Gitea, which the gateway forwards, are
+# connected; the one of GitLab, which is set neither in the gateway nor in the
+# sandbox, is not
+for server in github gitea; do
+    if grep -E "${server}.*(connected|✓)" <<< "${MCP}" > /dev/null; then
+        _pass "mcp_${server}_connected"
+    else
+        _fail "mcp_${server}_connected" "$(tail -n 20 <<< "${MCP}")"
+    fi
+done
+if grep -qi gitlab <<< "${MCP}"; then
+    _fail "mcp_gitlab_not_connected" "$(grep -i gitlab <<< "${MCP}")"
+else
+    _pass "mcp_gitlab_not_connected"
+fi
+
+# the sandbox lists the tools of GitHub and Gitea through the gateway, and the
+# address of GitLab, which is not set, answers 404
+mcp_tools() {
+    docker exec "${SANDBOX}" curl -sS -m 30 -X POST -H "Content-Type: application/json" -H "Accept: application/json, text/event-stream" \
+        -d '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' "http://opencode-gateway:8080/mcp/$1" 2>&1
+}
+for server in github:github_graphql gitea:gitea_rest_list_operations; do
+    TOOLS=$(mcp_tools "${server%%:*}")
+    if sed -n 's/^data: //p' <<< "${TOOLS}" | jq -e --arg tool "${server#*:}" '[.result.tools[].name] | index($tool) != null' > /dev/null 2>&1; then
+        _pass "mcp_${server%%:*}_tools_listed_through_the_gateway"
+        [[ "${server%%:*}" == github ]] && GITHUB_THROUGH_GATEWAY=listed
+    else
+        _fail "mcp_${server%%:*}_tools_listed_through_the_gateway" "$(head -c 500 <<< "${TOOLS}")"
+    fi
+done
+GITLAB=$(docker exec "${SANDBOX}" curl -s -m 10 -w '\n%{http_code}' -X POST -d '{}' http://opencode-gateway:8080/mcp/gitlab)
+if [[ "$(tail -n 1 <<< "${GITLAB}")" == "404" ]] && grep -q "MCP_GITLAB_URL is not set" <<< "${GITLAB}"; then
+    _pass "mcp_gitlab_not_set_answers_404"
+else
+    _fail "mcp_gitlab_not_set_answers_404" "${GITLAB}"
+fi
+
+# mwaeckerlin/mcp-github decides with its MCP_AUTH_TOKEN: asked directly from
+# the network of the services, it lists its tools with that token alone and
+# answers 401 to the placeholder of the sandbox, to the keys of Hindsight and
+# LiteLLM and to a call without any; so the tools the sandbox listed above
+# came with the token the gateway added. The keys are read from the secrets
+# of the gateway, never from a command line.
+STATUSES=$("${COMPOSE[@]}" exec -T opencode-gateway /usr/bin/node -e "
+const key = (name) => require('fs').readFileSync('/run/secrets/' + name, 'utf8').trim();
+const call = (authorization) => fetch('http://mcp-github:4000/', { method: 'POST',
+  headers: { 'content-type': 'application/json', accept: 'application/json, text/event-stream', ...(authorization ? { authorization } : {}) },
+  body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }) }).then((r) => r.status, (e) => e.message);
+Promise.all([call('Bearer ' + key('mcp_github_token')), call('Bearer the-gateway-replaces-this'),
+  call('Bearer ' + key('hindsight_key')), call('Bearer ' + key('litellm_key')), call()]).then((s) => console.log(s.join(' ')));
+" 2>&1)
+if [[ "${STATUSES}" == "200 401 401 401 401" && "${GITHUB_THROUGH_GATEWAY:-}" == listed ]]; then
+    _pass "mcp_github_gets_its_own_key_alone"
+else
+    _fail "mcp_github_gets_its_own_key_alone" "through the gateway: ${GITHUB_THROUGH_GATEWAY:-not listed}; directly with token, placeholder, Hindsight key, LiteLLM key, none: ${STATUSES}, expected 200 401 401 401 401"
+fi
+# the simulated server of Gitea logs the Authorization header of every call:
+# every call arrived without any, no key and no placeholder
+CALLS=$("${COMPOSE[@]}" logs --no-log-prefix mcp-gitea-simulated | grep "^REQUEST ")
+if [[ -z "${CALLS}" ]]; then
+    _fail "mcp_gitea_gets_its_own_key_alone" "no call arrived"
+elif grep -v "authorization=none$" <<< "${CALLS}" > /dev/null; then
+    _fail "mcp_gitea_gets_its_own_key_alone" "$(grep -v "authorization=none$" <<< "${CALLS}" | head -n 5)"
+else
+    _pass "mcp_gitea_gets_its_own_key_alone"
+fi
+
+# a name other than github, gitea and gitlab stops the start with a message
+if OUT=$(docker exec -e OPENCODE_GATEWAY_MCP_SERVERS="github,bitbucket" "${SANDBOX}" /entrypoint.sh --print-config 2>&1); then
+    _fail "unknown_mcp_server_stops_the_start" "the start accepted «bitbucket»"
+elif grep -q "unknown MCP server «bitbucket»" <<< "${OUT}"; then
+    _pass "unknown_mcp_server_stops_the_start"
+else
+    _fail "unknown_mcp_server_stops_the_start" "${OUT}"
+fi
+
+# the sandbox holds no key and no token: not in its environment, not in its
+# configuration, not in any file it can read outside the workspace
+for name in litellm hindsight mcp-github; do
+    case "${name}" in
+        litellm) key="${OPENCODE_E2E_LITELLM_KEY}" ;;
+        hindsight) key="${OPENCODE_E2E_HINDSIGHT_KEY}" ;;
+        mcp-github) key="${OPENCODE_E2E_MCP_GITHUB_TOKEN}" ;;
+    esac
     if docker exec "${SANDBOX}" env | grep -q "${key}"; then
         _fail "no_${name}_key_in_sandbox" "the key stands in the environment"
     elif docker exec "${SANDBOX}" /entrypoint.sh --print-config | grep -q "${key}"; then
@@ -148,8 +243,10 @@ for name in litellm hindsight; do
     fi
 done
 
-# the sandbox reaches LiteLLM and Hindsight only through the gateway
-for target in litellm=http://litellm:4000/health/readiness hindsight=http://hindsight:8888/health; do
+# the sandbox reaches LiteLLM, Hindsight and the MCP servers of the forges only
+# through the gateway
+for target in litellm=http://litellm:4000/health/readiness hindsight=http://hindsight:8888/health \
+        mcp-github=http://mcp-github:4000/healthz mcp-gitea=http://mcp-gitea-simulated:4000/healthz; do
     if docker exec "${SANDBOX}" curl -fsS -m 5 -o /dev/null "${target#*=}" 2> /dev/null; then
         _fail "sandbox_cannot_reach_${target%%=*}" "${target#*=} answered"
     else
@@ -247,7 +344,7 @@ fi
 # an alert as Grafana sends it, with and without the token; the answer is the
 # status of the relay, the body of the alert comes from standard input
 send_alert() {
-    "${COMPOSE[@]}" run --rm -T alert-sender -s -o /dev/null -w '%{http_code}' -m 30 -X POST \
+    "${COMPOSE[@]}" exec -T alert-sender curl -s -o /dev/null -w '%{http_code}' -m 30 -X POST \
         -H "Content-Type: application/json" "$@" --data-binary @- "http://opencode-subscription:4096/alert" <<< "${GRAFANA_ALERT}"
 }
 STATUS=$(send_alert)
@@ -315,7 +412,7 @@ alert_arrives() {
 # the request of a sender on the network of Alertmanager and Grafana; prints
 # the body of the answer, then its status
 sender() {
-    "${COMPOSE[@]}" run --rm -T alert-sender -sS -m 60 -w '\n%{http_code}' "$@"
+    "${COMPOSE[@]}" exec -T alert-sender curl -sS -m 60 -w '\n%{http_code}' "$@"
 }
 
 # Alertmanager sends an alert it received to the relay, with the token from
@@ -356,7 +453,7 @@ else
 fi
 
 # below the base path, through the proxy, the relay of the second sandbox
-BASE_ALERT=$("${COMPOSE[@]}" run --rm -T -e ALERT_TOKEN="${ALERT_TOKEN}" --entrypoint /opt/venv/bin/python browser -c '
+BASE_ALERT=$("${COMPOSE[@]}" exec -T -e ALERT_TOKEN="${ALERT_TOKEN}" browser /opt/venv/bin/python -c '
 import os, sys, requests
 answer = requests.post("http://proxy:8080/opencode/alert", data=sys.stdin.buffer.read(), timeout=30,
                        headers={"Content-Type": "application/json", "Authorization": "Bearer " + os.environ["ALERT_TOKEN"]})
@@ -422,22 +519,165 @@ else
     _fail "broken_model_failed" "the answer of broken-model carries no error"
 fi
 
+# the alert port of its own: the network of the alerts reaches /alert on port
+# 4097 and nothing else of the sandbox, the network of the agents reaches the
+# web interface and its API on port 4096
+wait_healthy opencode-isolated && _pass "isolated_web_interface_healthy" || _fail "isolated_web_interface_healthy" "port 4096 does not answer on the loopback address"
+ISOLATED=$("${COMPOSE[@]}" ps -q opencode-isolated)
+# OpenCode answers its first session request late, as above; at most 300s
+for _ in $(seq 1 300); do
+    LOG=$("${COMPOSE[@]}" logs opencode-isolated)
+    grep -q "opencode: alerts on port 4097/alert go to the session" <<< "${LOG}" && break
+    sleep 1
+done
+STATUS=$(sender -o /dev/null -X POST -H "Content-Type: application/json" -H "Authorization: Bearer ${ALERT_TOKEN}" \
+    --data-binary "${GRAFANA_ALERT}" http://opencode-isolated:4097/alert | tail -n 1)
+ISOLATED_SESSION=$(docker exec "${ISOLATED}" curl -fsS -m 30 http://localhost:4096/session \
+    | jq -r '[.[] | select(.title == "Alerts" and (.parentID == null))] | sort_by(.time.updated) | last | .id // empty')
+if [[ "${STATUS}" == "200" ]] && docker exec "${ISOLATED}" curl -fsS -m 30 "http://localhost:4096/session/${ISOLATED_SESSION}/message" \
+        | jq -e '[.[].parts[] | select(.type == "text") | .text | contains("alertname = T2")] | any' > /dev/null; then
+    _pass "alert_port_takes_alerts_from_the_alert_network"
+else
+    _fail "alert_port_takes_alerts_from_the_alert_network" "status ${STATUS}, session «${ISOLATED_SESSION}»"
+fi
+STATUS=$(sender -o /dev/null http://opencode-isolated:4097/session | tail -n 1)
+[[ "${STATUS}" == "404" ]] && _pass "alert_port_answers_alert_alone" || _fail "alert_port_answers_alert_alone" "GET /session on port 4097: ${STATUS}"
+# no answer at all on port 4096 from the network of the alerts: curl reports
+# the connection as refused (7) or as timed out (28), and no status
+REACHED=$("${COMPOSE[@]}" exec -T alert-sender curl -s -o /dev/null -m 10 -w '%{http_code}' http://opencode-isolated:4096/global/health)
+CODE=$?
+if [[ "${CODE}" == "7" || "${CODE}" == "28" ]] && [[ "${REACHED}" == "000" ]]; then
+    _pass "api_unreachable_from_the_alert_network"
+else
+    _fail "api_unreachable_from_the_alert_network" "curl exit ${CODE}, status ${REACHED}"
+fi
+HEALTH=$("${COMPOSE[@]}" exec -T agent-client curl -fsS -m 30 http://opencode-isolated:4096/global/health 2>&1)
+if grep -q '"healthy":true' <<< "${HEALTH}"; then
+    _pass "api_reachable_from_the_agent_network"
+else
+    _fail "api_reachable_from_the_agent_network" "${HEALTH}"
+fi
+# the alert port answers in the network of the alerts alone: from the network
+# of the sandboxes and from the one of the agents it answers nothing, the
+# connection refused (7) or timed out (28)
+REACHED=$(docker exec "${SANDBOX}" curl -s -o /dev/null -m 10 -w '%{http_code}' -X POST http://opencode-isolated:4097/alert)
+CODE=$?
+if [[ "${CODE}" == "7" || "${CODE}" == "28" ]] && [[ "${REACHED}" == "000" ]]; then
+    _pass "alert_port_unreachable_from_the_sandbox_network"
+else
+    _fail "alert_port_unreachable_from_the_sandbox_network" "curl exit ${CODE}, status ${REACHED}"
+fi
+REACHED=$("${COMPOSE[@]}" exec -T agent-client curl -s -o /dev/null -m 10 -w '%{http_code}' -X POST http://opencode-isolated:4097/alert)
+CODE=$?
+if [[ "${CODE}" == "7" || "${CODE}" == "28" ]] && [[ "${REACHED}" == "000" ]]; then
+    _pass "alert_port_unreachable_from_the_agent_network"
+else
+    _fail "alert_port_unreachable_from_the_agent_network" "curl exit ${CODE}, status ${REACHED}"
+fi
+# the connections a bound container opens itself still work: the sandbox on
+# the address of the network agents reaches the gateway on the network
+# sandbox, and the gateway on the address of the network sandbox reaches
+# LiteLLM on the network services
+if docker exec "${ISOLATED}" curl -fsS -m 10 -o /dev/null http://opencode-gateway:8080/health 2> /dev/null; then
+    _pass "outgoing_connection_of_the_sandbox_under_its_listen_host"
+else
+    _fail "outgoing_connection_of_the_sandbox_under_its_listen_host" "opencode-isolated reached no gateway"
+fi
+OUTGOING=$("${COMPOSE[@]}" exec -T opencode-gateway /usr/bin/node -e \
+    "fetch('http://litellm:4000/health/readiness', { signal: AbortSignal.timeout(10000) }).then((r) => console.log('status ' + r.status), (e) => console.log('unreachable ' + (e.cause?.code ?? e.name)))" 2>&1)
+if [[ "${OUTGOING}" == "status 200" ]]; then
+    _pass "outgoing_connection_of_the_gateway_under_its_listen_host"
+else
+    _fail "outgoing_connection_of_the_gateway_under_its_listen_host" "${OUTGOING}"
+fi
+
+# a listen host that resolves to another address of its network, as the name
+# of a Swarm service with endpoint_mode vip resolves to the virtual address:
+# opencode-vip binds its own address 10.250.77.20 in that network and gets
+# healthy, answers there from the network of the delegation, and answers
+# nothing on the network of the alerts
+if wait_healthy opencode-vip && grep -q "opencode: serving at the root on port 4096 on 10.250.77.20, 127.0.0.1" \
+        <<< "$("${COMPOSE[@]}" logs opencode-vip 2>&1)"; then
+    _pass "listen_host_on_a_foreign_address_binds_its_own"
+else
+    _fail "listen_host_on_a_foreign_address_binds_its_own" "$("${COMPOSE[@]}" logs --tail 20 opencode-vip 2>&1)"
+fi
+VIP=$("${COMPOSE[@]}" exec -T delegating-agent curl -fsS -m 30 http://10.250.77.20:4096/global/health 2>&1)
+if grep -q '"healthy":true' <<< "${VIP}"; then
+    _pass "listen_host_on_a_foreign_address_reachable_from_the_delegation"
+else
+    _fail "listen_host_on_a_foreign_address_reachable_from_the_delegation" "${VIP}"
+fi
+REACHED=$("${COMPOSE[@]}" exec -T alert-sender curl -s -o /dev/null -m 10 -w '%{http_code}' http://opencode-vip:4096/global/health)
+CODE=$?
+if [[ "${CODE}" == "7" || "${CODE}" == "28" ]] && [[ "${REACHED}" == "000" ]]; then
+    _pass "listen_host_on_a_foreign_address_unreachable_from_the_alert_network"
+else
+    _fail "listen_host_on_a_foreign_address_unreachable_from_the_alert_network" "curl exit ${CODE}, status ${REACHED}"
+fi
+
+# a listen host that resolves only after the start: the sandbox waits for the
+# name of late-peer, which starts once the sandbox reports the wait, and then
+# gets healthy and answers on the network agents
+# a stack of an earlier run with --keep holds both already, so the case starts
+# from neither
+"${COMPOSE[@]}" rm -sf late-peer opencode-late > /dev/null 2>&1
+"${COMPOSE[@]}" up -d opencode-late || _fail "listen_host_resolving_after_the_start_gets_healthy" "opencode-late did not start"
+# OpenCode itself answers first, then the front process asks for the name; at
+# most 300s for a loaded machine, the bound of the first answer above
+for _ in $(seq 1 300); do
+    LOG=$("${COMPOSE[@]}" logs opencode-late 2>&1)
+    grep -q "waiting for OPENCODE_LISTEN_HOST late-peer" <<< "${LOG}" && break
+    sleep 1
+done
+if grep -q "waiting for OPENCODE_LISTEN_HOST late-peer for at most 300 seconds (OPENCODE_LISTEN_TIMEOUT)" <<< "${LOG}"; then
+    if "${COMPOSE[@]}" up -d late-peer && wait_healthy opencode-late; then
+        LATE=$("${COMPOSE[@]}" exec -T agent-client curl -fsS -m 30 http://opencode-late:4096/global/health 2>&1)
+    else
+        LATE="late-peer did not start, or opencode-late did not get healthy"
+    fi
+    if grep -q '"healthy":true' <<< "${LATE}"; then
+        _pass "listen_host_resolving_after_the_start_gets_healthy"
+    else
+        _fail "listen_host_resolving_after_the_start_gets_healthy" "${LATE}"
+    fi
+else
+    _fail "listen_host_resolving_after_the_start_gets_healthy" "opencode-late reported no wait for late-peer: $("${COMPOSE[@]}" logs --tail 20 opencode-late 2>&1)"
+fi
+# a listen host that never resolves stops the start after
+# OPENCODE_LISTEN_TIMEOUT with a message that names both settings
+NEVER=$("${COMPOSE[@]}" run --rm -T -e OPENCODE_LISTEN_HOST=never-there -e OPENCODE_LISTEN_TIMEOUT=5 opencode-late 2>&1)
+CODE=$?
+if [[ "${CODE}" == "1" ]] && grep -q 'OPENCODE_LISTEN_HOST is "never-there", which names no address of this container within OPENCODE_LISTEN_TIMEOUT=5 seconds' <<< "${NEVER}"; then
+    _pass "listen_host_never_resolving_stops_the_start"
+else
+    _fail "listen_host_never_resolving_stops_the_start" "exit ${CODE}: $(tail -n 5 <<< "${NEVER}")"
+fi
+
+# the gateway answers in the network of the sandboxes alone: from the network
+# of the services, where LiteLLM, Hindsight and the MCP servers stand, its
+# port answers nothing
+REACHED=$("${COMPOSE[@]}" exec -T mcp-gitea-simulated /usr/bin/node -e \
+    "fetch('http://opencode-gateway:8080/health', { signal: AbortSignal.timeout(10000) }).then((r) => console.log('status ' + r.status), (e) => console.log('unreachable ' + (e.cause?.code ?? e.name)))" 2>&1)
+if [[ "${REACHED}" == "unreachable ECONNREFUSED" || "${REACHED}" == "unreachable TimeoutError" ]]; then
+    _pass "gateway_unreachable_from_the_services_network"
+else
+    _fail "gateway_unreachable_from_the_services_network" "${REACHED}"
+fi
+
 # Chromium below /opencode through Traefik, and at the root; the login link in
-# Chromium and Firefox
-if "${COMPOSE[@]}" run --rm -e ENGINES=chromium browser /opt/venv/bin/pytest -v --tb=short -W error -p no:cacheprovider test_base_path.py test_root.py; then
+# Chromium and Firefox: one container, one call of pytest, each browser
+# opened once (tests/e2e/browser/conftest.py)
+if "${COMPOSE[@]}" exec -T -e ENGINES=chromium,firefox browser /opt/venv/bin/pytest -v --tb=short -W error -p no:cacheprovider \
+        test_base_path.py test_root.py test_login_link.py; then
     _pass "browser_suite"
 else
     _fail "browser_suite" "see the pytest output above"
-fi
-if "${COMPOSE[@]}" run --rm -e ENGINES=chromium,firefox browser /opt/venv/bin/pytest -v --tb=short -W error -p no:cacheprovider test_login_link.py; then
-    _pass "browser_login_link"
-else
-    _fail "browser_login_link" "see the pytest output above"
 fi
 
 echo ""
 echo "==> OpenCode end to end: ${PASS} passed, ${FAIL} failed"
 if [[ ${FAIL} -gt 0 ]]; then
-    "${COMPOSE[@]}" logs --tail 40 opencode-gateway opencode-sandbox opencode-base-path opencode-subscription proxy
+    "${COMPOSE[@]}" logs --tail 40 opencode-gateway opencode-sandbox opencode-base-path opencode-subscription opencode-isolated mcp-github mcp-gitea-simulated proxy
     exit 1
 fi

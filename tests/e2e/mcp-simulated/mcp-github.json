@@ -1,0 +1,90 @@
+{
+  "initialize": {
+    "status": 200,
+    "headers": {
+      "cache-control": "no-cache",
+      "connection": "keep-alive",
+      "content-length": "170",
+      "content-type": "text/event-stream",
+      "date": "Mon, 02 Nov 2026 13:42:43 GMT"
+    },
+    "body": "event: message\ndata: {\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"mcp-github\",\"version\":\"1.0.0\"}},\"jsonrpc\":\"2.0\",\"id\":0}\n\n"
+  },
+  "initialize_unknown_version": {
+    "status": 200,
+    "headers": {
+      "cache-control": "no-cache",
+      "connection": "keep-alive",
+      "content-length": "170",
+      "content-type": "text/event-stream",
+      "date": "Mon, 02 Nov 2026 13:42:43 GMT"
+    },
+    "body": "event: message\ndata: {\"result\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"mcp-github\",\"version\":\"1.0.0\"}},\"jsonrpc\":\"2.0\",\"id\":0}\n\n"
+  },
+  "initialized": {
+    "status": 202,
+    "headers": {
+      "connection": "keep-alive",
+      "content-type": "text/plain; charset=UTF-8",
+      "date": "Mon, 02 Nov 2026 13:42:43 GMT",
+      "keep-alive": "timeout=5",
+      "transfer-encoding": "chunked"
+    },
+    "body": ""
+  },
+  "tools_list": {
+    "status": 200,
+    "headers": {
+      "cache-control": "no-cache",
+      "connection": "keep-alive",
+      "content-length": "10927",
+      "content-type": "text/event-stream",
+      "date": "Mon, 02 Nov 2026 13:42:43 GMT"
+    },
+    "body": "event: message\ndata: {\"result\":{\"tools\":[{\"name\":\"github_rest_list_operations\",\"description\":\"List allowlisted GitHub REST operations and the matching MCP tool family.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"family\":{\"type\":\"string\",\"enum\":[\"github_labels_milestones_rest\",\"github_actions_workflows_rest\",\"github_checks_status_rest\",\"github_notifications_reactions_rest\",\"github_users_orgs_teams_rest\",\"github_rest_misc\",\"github_webhooks_deployments_rest\",\"github_commits_rest\",\"github_codespaces_rest\",\"github_git_data_rest\",\"github_issues_rest\",\"github_releases_tags_rest\",\"github_discussions_projects_rest\",\"github_pull_requests_rest\",\"github_branches_rest\",\"github_repositories_rest\",\"github_search_rest\"]},\"limit\":{\"type\":\"integer\",\"minimum\":1,\"maximum\":100},\"offset\":{\"type\":\"integer\",\"minimum\":0,\"maximum\":10000}},\"additionalProperties\":false}},{\"name\":\"github_branches_rest\",\"description\":\"GitHub branch APIs (branch metadata, branch protection, and branch listings).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"operationId\":{\"type\":\"string\",\"description\":\"GitHub OpenAPI operationId for the selected tool family\"},\"parameters\":{\"type\":\"object\",\"description\":\"Arguments for the selected operation (route and query/body fields)\",\"additionalProperties\":true}},\"required\":[\"operationId\"],\"additionalProperties\":false}},{\"name\":\"github_commits_rest\",\"description\":\"GitHub commit APIs (commit listing, commit metadata, statuses on commits, and comparisons).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"operationId\":{\"type\":\"string\",\"description\":\"GitHub OpenAPI operationId for the selected tool family\"},\"parameters\":{\"type\":\"object\",\"description\":\"Arguments for the selected operation (route and query/body fields)\",\"additionalProperties\":true}},\"required\":[\"operationId\"],\"additionalProperties\":false}},{\"name\":\"github_git_data_rest\",\"description\":\"Git database APIs (trees, blobs, refs, tags, and low-level git object endpoints).\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"operationId\":{\"type\":\"string\",\"description\":\"GitHub OpenAPI operationId for the selected tool family\"},\"parameters\":{\"type\":\"object\",\"description\":\"Arguments for the selected operation (route and query/body fields)\",\"additionalProperties\":true}},\"required\":[\"operationId\"],\"additionalProperties\":false}},{\"name\":\"github_pull_requests_rest\",\"description\":\"Pull Request APIs including PR metadata, reviews, comments, and changed files.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"operationId\":{\"type\":\"string\",\"description\":\"GitHub OpenAPI operationId for the selected tool family\"},\"parameters\":{\"type\":\"object\",\"description\":\"Arguments for the selected operation (route and query/body fields)\",\"additionalProperties\":true}},\"required\":[\"operationId\"],\"additionalProperties\":false}},{\"name\":\"github_labels_milestones_rest\",\"description\":\"Label and milestone APIs for repositories and issues.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"operationId\":{\"type\":\"string\",\"description\":\"GitHub OpenAPI operationId for the selected tool family\"},\"parameters\":{\"type\":\"object\",\"description\":\"Arguments for the selected operation (route and query/body fields)\",\"additionalProperties\":true}},\"required\":[\"operationId\"],\"additionalProperties\":false}},{\"name\":\"github_issues_rest\",\"description\":\"Issue APIs including issue comments and issue timeline/event operations.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"operationId\":{\"type\":\"string\",\"description\":\"GitHub OpenAPI operationId for the selected tool family\"},\"parameters\":{\"type\":\"object\",\"description\":\"Arguments for the selected operation (route and query/body fields)\",\"additionalProperties\":true}},\"required\":[\"operationId\"],\"additionalProperties\":false}},{\"name\":\"github_releases_tags_rest\",\"description\":\"Release and tag APIs including release assets and git tags.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"operationId\":{\"type\":\"string\",\"description\":\"GitHub OpenAPI operationId for the selected tool family\"},\"parameters\":{\"type\":\"object\",\"description\":\"Arguments for the selected operation (route and query/body fields)\",\"additionalProperties\":true}},\"required\":[\"operationId\"],\"additionalProperties\":false}},{\"name\":\"github_actions_workflows_rest\",\"description\":\"GitHub Actions APIs including workflows, workflow runs, artifacts, and runners.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"operationId\":{\"type\":\"string\",\"description\":\"GitHub OpenAPI operationId for the selected tool family\"},\"parameters\":{\"type\":\"object\",\"description\":\"Arguments for the selected operation (route and query/body fields)\",\"additionalProperties\":true}},\"required\":[\"operationId\"],\"additionalProperties\":false}},{\"name\":\"github_checks_status_rest\",\"description\":\"Checks and status APIs including check runs, check suites, and combined status endpoints.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"operationId\":{\"type\":\"string\",\"description\":\"GitHub OpenAPI operationId for the selected tool family\"},\"parameters\":{\"type\":\"object\",\"description\":\"Arguments for the selected operation (route and query/body fields)\",\"additionalProperties\":true}},\"required\":[\"operationId\"],\"additionalProperties\":false}},{\"name\":\"github_discussions_projects_rest\",\"description\":\"Discussion and classic Projects APIs, including organization and repository projects.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"operationId\":{\"type\":\"string\",\"description\":\"GitHub OpenAPI operationId for the selected tool family\"},\"parameters\":{\"type\":\"object\",\"description\":\"Arguments for the selected operation (route and query/body fields)\",\"additionalProperties\":true}},\"required\":[\"operationId\"],\"additionalProperties\":false}},{\"name\":\"github_users_orgs_teams_rest\",\"description\":\"User, organization, and team APIs including memberships, invitations, and profile data.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"operationId\":{\"type\":\"string\",\"description\":\"GitHub OpenAPI operationId for the selected tool family\"},\"parameters\":{\"type\":\"object\",\"description\":\"Arguments for the selected operation (route and query/body fields)\",\"additionalProperties\":true}},\"required\":[\"operationId\"],\"additionalProperties\":false}},{\"name\":\"github_search_rest\",\"description\":\"GitHub search APIs for repositories, code, issues, pull requests, users, and topics.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"operationId\":{\"type\":\"string\",\"description\":\"GitHub OpenAPI operationId for the selected tool family\"},\"parameters\":{\"type\":\"object\",\"description\":\"Arguments for the selected operation (route and query/body fields)\",\"additionalProperties\":true}},\"required\":[\"operationId\"],\"additionalProperties\":false}},{\"name\":\"github_notifications_reactions_rest\",\"description\":\"Notifications, activity, and reactions APIs.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"operationId\":{\"type\":\"string\",\"description\":\"GitHub OpenAPI operationId for the selected tool family\"},\"parameters\":{\"type\":\"object\",\"description\":\"Arguments for the selected operation (route and query/body fields)\",\"additionalProperties\":true}},\"required\":[\"operationId\"],\"additionalProperties\":false}},{\"name\":\"github_webhooks_deployments_rest\",\"description\":\"Webhook and deployment APIs including repository/org hooks and deployment statuses.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"operationId\":{\"type\":\"string\",\"description\":\"GitHub OpenAPI operationId for the selected tool family\"},\"parameters\":{\"type\":\"object\",\"description\":\"Arguments for the selected operation (route and query/body fields)\",\"additionalProperties\":true}},\"required\":[\"operationId\"],\"additionalProperties\":false}},{\"name\":\"github_codespaces_rest\",\"description\":\"GitHub Codespaces and hosted compute APIs.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"operationId\":{\"type\":\"string\",\"description\":\"GitHub OpenAPI operationId for the selected tool family\"},\"parameters\":{\"type\":\"object\",\"description\":\"Arguments for the selected operation (route and query/body fields)\",\"additionalProperties\":true}},\"required\":[\"operationId\"],\"additionalProperties\":false}},{\"name\":\"github_repositories_rest\",\"description\":\"Repository APIs including repository metadata, contents, collaborators, branches, and settings.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"operationId\":{\"type\":\"string\",\"description\":\"GitHub OpenAPI operationId for the selected tool family\"},\"parameters\":{\"type\":\"object\",\"description\":\"Arguments for the selected operation (route and query/body fields)\",\"additionalProperties\":true}},\"required\":[\"operationId\"],\"additionalProperties\":false}},{\"name\":\"github_rest_misc\",\"description\":\"All remaining GitHub REST APIs not covered by the dedicated family tools.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"operationId\":{\"type\":\"string\",\"description\":\"GitHub OpenAPI operationId for the selected tool family\"},\"parameters\":{\"type\":\"object\",\"description\":\"Arguments for the selected operation (route and query/body fields)\",\"additionalProperties\":true}},\"required\":[\"operationId\"],\"additionalProperties\":false}},{\"name\":\"github_graphql\",\"description\":\"Run GitHub GraphQL operations using a named operation with validated inputs.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"operationName\":{\"type\":\"string\",\"minLength\":1,\"description\":\"Named GraphQL operation to execute\"},\"query\":{\"type\":\"string\",\"minLength\":1,\"description\":\"GraphQL query or mutation text\"},\"variables\":{\"type\":\"object\",\"additionalProperties\":true,\"description\":\"GraphQL variables object\"}},\"required\":[\"operationName\",\"query\"],\"additionalProperties\":false}},{\"name\":\"github_copilot_assign_issue\",\"description\":\"Assign GitHub Copilot cloud agent to an existing issue. Copilot will research the issue, create an implementation plan, make code changes on a branch, and open a pull request. Requires a Copilot plan (Pro, Pro+, Business, or Enterprise) with cloud agent enabled in the repository. This feature is in public preview and subject to change.\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"owner\":{\"type\":\"string\",\"description\":\"Repository owner (user or organization)\"},\"repo\":{\"type\":\"string\",\"description\":\"Repository name\"},\"issue_number\":{\"type\":\"integer\",\"minimum\":1,\"description\":\"Issue number to assign Copilot to\"},\"agent_assignment\":{\"type\":\"object\",\"description\":\"Optional agent assignment configuration\",\"properties\":{\"target_repo\":{\"type\":\"string\",\"description\":\"Repository where Copilot will make code changes (defaults to owner/repo)\"},\"base_branch\":{\"type\":\"string\",\"description\":\"Branch to use as the base for Copilot's changes\"},\"custom_instructions\":{\"type\":\"string\",\"description\":\"Additional instructions for Copilot beyond the issue body\"},\"custom_agent\":{\"type\":\"string\",\"description\":\"Name of a custom agent profile to use\"},\"model\":{\"type\":\"string\",\"description\":\"AI model for Copilot to use (e.g. 'gpt-4o', 'claude-3-7-sonnet')\"}},\"additionalProperties\":false}},\"required\":[\"owner\",\"repo\",\"issue_number\"],\"additionalProperties\":false}}]},\"jsonrpc\":\"2.0\",\"id\":1}\n\n"
+  },
+  "get": {
+    "status": 200,
+    "headers": {
+      "cache-control": "no-cache, no-transform",
+      "connection": "keep-alive",
+      "content-type": "text/event-stream",
+      "date": "Mon, 02 Nov 2026 13:42:43 GMT",
+      "transfer-encoding": "chunked"
+    },
+    "error": "TimeoutError: The operation was aborted due to timeout"
+  },
+  "delete": {
+    "status": 200,
+    "headers": {
+      "connection": "keep-alive",
+      "content-type": "text/plain; charset=UTF-8",
+      "date": "Mon, 02 Nov 2026 13:42:48 GMT",
+      "keep-alive": "timeout=5",
+      "transfer-encoding": "chunked"
+    },
+    "body": ""
+  },
+  "other_path": {
+    "status": 404,
+    "headers": {
+      "connection": "keep-alive",
+      "content-type": "application/json",
+      "date": "Mon, 02 Nov 2026 13:42:48 GMT",
+      "keep-alive": "timeout=5",
+      "transfer-encoding": "chunked"
+    },
+    "body": "{\"error\":\"not_found\",\"message\":\"Unknown endpoint\"}"
+  },
+  "healthz": {
+    "status": 200,
+    "headers": {
+      "connection": "keep-alive",
+      "content-type": "application/json",
+      "date": "Mon, 02 Nov 2026 13:42:48 GMT",
+      "keep-alive": "timeout=5",
+      "transfer-encoding": "chunked"
+    },
+    "body": "{\"ok\":true,\"status\":\"degraded\",\"githubTokenConfigured\":false,\"message\":\"GitHub token is not configured, GitHub service is limited\"}"
+  }
+}

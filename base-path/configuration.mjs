@@ -7,6 +7,7 @@
 // the settings once at start. Without any of them the image starts OpenCode
 // directly, as before.
 import crypto from "node:crypto";
+import * as listenHost from "#listen-addresses";
 
 const SEGMENT = /^[A-Za-z0-9._~-]+$/;
 
@@ -65,6 +66,65 @@ export function parsePort(value) {
     );
   }
   return port;
+}
+
+// OPENCODE_ALERT_PORT: undefined where the alert relay answers on the port of
+// the web interface, otherwise a port of its own that answers /alert alone.
+export function parseAlertPort(value, port) {
+  const raw = (value ?? "").trim();
+  if (raw === "") return undefined;
+  const alertPort = Number(raw);
+  if (!/^\d+$/.test(raw) || !Number.isInteger(alertPort) || alertPort < 1 || alertPort > 65535) {
+    throw new ConfigurationError(`OPENCODE_ALERT_PORT is ${JSON.stringify(value)}; it must be a port number from 1 to 65535`);
+  }
+  if (alertPort === port || alertPort === UPSTREAM_PORT) {
+    throw new ConfigurationError(
+      `OPENCODE_ALERT_PORT is ${alertPort}, the port of ${alertPort === port ? "the web interface (OPENCODE_PORT)" : "OpenCode behind the front process"}; choose another port`,
+    );
+  }
+  return alertPort;
+}
+
+// OPENCODE_LISTEN_HOST and OPENCODE_ALERT_HOST: "" where the web interface or
+// the alert port answers on every address of the container, otherwise a host
+// name or an address of the container, such as a network alias that only one
+// network carries.
+export function parseListenHost(value, setting = "OPENCODE_LISTEN_HOST") {
+  return asConfigurationError(() => listenHost.parseListenHost(setting, value));
+}
+
+// The addresses of this container on which the web interface answers for the
+// IPv4 addresses `resolved` that the name of OPENCODE_LISTEN_HOST resolves
+// to; `interfaces` is the table of os.networkInterfaces(), see
+// lib/listen-addresses.mjs.
+export function listenAddresses(name, resolved, interfaces, setting = "OPENCODE_LISTEN_HOST") {
+  return asConfigurationError(() => listenHost.listenAddresses(setting, name, resolved, interfaces));
+}
+
+// OPENCODE_LISTEN_TIMEOUT: the seconds the start waits for a listen host or
+// an alert host to resolve, 120 by default
+export function parseListenTimeout(value) {
+  return asConfigurationError(() => listenHost.parseListenTimeout(value));
+}
+
+// the addresses of a name of the container, resolved at start, waiting at
+// most `timeout` seconds for the name
+export async function resolveListenAddresses(name, setting = "OPENCODE_LISTEN_HOST", timeout = listenHost.DEFAULT_TIMEOUT) {
+  try {
+    return await listenHost.resolveListenAddresses(setting, name, timeout);
+  } catch (error) {
+    if (error instanceof listenHost.ListenHostError) throw new ConfigurationError(error.message);
+    throw error;
+  }
+}
+
+function asConfigurationError(call) {
+  try {
+    return call();
+  } catch (error) {
+    if (error instanceof listenHost.ListenHostError) throw new ConfigurationError(error.message);
+    throw error;
+  }
 }
 
 // LITELLM_SUBSCRIPTION_LOGIN_URL: "" for no link, otherwise an http or https

@@ -1,6 +1,7 @@
 # End-to-end stack of tests/run-e2e.sh: a real LiteLLM with a mock model that
 # demands its master key, a real Hindsight that demands its tenant key, the
-# gateway that holds both keys, and the sandbox that holds none; the same
+# real MCP server of GitHub, the one of Gitea as its recorded answers, the
+# gateway that holds the keys, and the sandbox that holds none; the same
 # sandbox below the base path /opencode behind Traefik, and at the root with
 # the login link, the alert relay and a subscription model whose simulated
 # OpenAI refuses its expired login; a real Alertmanager and a real Grafana
@@ -44,6 +45,27 @@ services:
     networks:
       - services
 
+  # the real mwaeckerlin/mcp-github without a token of GitHub, in which it
+  # lists its tools without calling GitHub; it demands the token of its
+  # MCP_AUTH_TOKEN, which the gateway holds
+  mcp-github:
+    image: mwaeckerlin/mcp-github
+    environment:
+      MCP_AUTH_TOKEN: ${OPENCODE_E2E_MCP_GITHUB_TOKEN}
+    networks:
+      - services
+
+  # mwaeckerlin/mcp-gitea as an MCP client sees it, with the answers the real
+  # server gave (mcp-simulated/record.mjs), until its image is published
+  mcp-gitea-simulated:
+    build: mcp-simulated
+    image: mwaeckerlin/opencode-e2e-mcp-simulated
+    environment:
+      MCP_SIMULATED_FORGE: gitea
+    networks:
+      - services
+
+  # GitHub with its token, Gitea without any, GitLab not set
   opencode-gateway:
     image: mwaeckerlin/opencode:gateway
     environment:
@@ -51,12 +73,19 @@ services:
       HINDSIGHT_URL: http://hindsight:8888
       LITELLM_API_KEY_FILE: /run/secrets/litellm_key
       HINDSIGHT_API_KEY_FILE: /run/secrets/hindsight_key
+      MCP_GITHUB_URL: http://mcp-github:4000
+      MCP_GITHUB_AUTH_TOKEN_FILE: /run/secrets/mcp_github_token
+      MCP_GITEA_URL: http://mcp-gitea-simulated:4000
+      # the gateway answers in the network of the sandboxes alone
+      OPENCODE_GATEWAY_LISTEN_HOST: opencode-gateway-sandbox
     secrets:
       - litellm_key
       - hindsight_key
+      - mcp_github_token
     networks:
-      - sandbox
-      - services
+      sandbox:
+        aliases: [opencode-gateway-sandbox]
+      services: {}
 
   opencode-sandbox:
     image: mwaeckerlin/opencode:sandbox
@@ -65,6 +94,7 @@ services:
       OPENCODE_MODELS: test-model
       HINDSIGHT_SHARED_BANK: shared
       HINDSIGHT_OWN_BANK: opencode
+      OPENCODE_GATEWAY_MCP_SERVERS: github,gitea
       OPENCODE_SERVER_PASSWORD_FILE: /run/secrets/server_password
     secrets:
       - server_password
@@ -108,12 +138,85 @@ services:
       - web
       - alerting
 
+  # the same image without a server password, as the agents of a stack share
+  # it, with the alert relay on a port of its own on the address of the
+  # network alerting alone and the web interface on the address of the
+  # network agents alone
+  opencode-isolated:
+    image: mwaeckerlin/opencode:sandbox
+    environment:
+      OPENCODE_GATEWAY_URL: http://opencode-gateway:8080
+      OPENCODE_MODELS: test-model
+      OPENCODE_ALERT_TOKEN_SHA256: ${OPENCODE_E2E_ALERT_TOKEN_SHA256}
+      OPENCODE_ALERT_PORT: "4097"
+      OPENCODE_ALERT_HOST: opencode-isolated-alerting
+      OPENCODE_LISTEN_HOST: opencode-isolated-agents
+    networks:
+      sandbox: {}
+      agents:
+        aliases: [opencode-isolated-agents]
+      alerting:
+        aliases: [opencode-isolated-alerting]
+
+  # a sandbox whose listen host resolves the way a Swarm service with
+  # endpoint_mode vip resolves: to an address of its network that is not its
+  # own, 10.250.77.2, which no container holds, while the sandbox holds
+  # 10.250.77.20; it also stands on the network of the alerts
+  opencode-vip:
+    image: mwaeckerlin/opencode:sandbox
+    environment:
+      OPENCODE_GATEWAY_URL: http://opencode-gateway:8080
+      OPENCODE_MODELS: test-model
+      OPENCODE_LISTEN_HOST: opencode-vip-service
+    extra_hosts:
+      - "opencode-vip-service:10.250.77.2"
+    networks:
+      delegation:
+        ipv4_address: 10.250.77.20
+      alerting: {}
+
+  # a sandbox whose listen host is another service, late-peer, which
+  # tests/run-e2e.sh starts only after the sandbox waits for its name, as a
+  # Swarm starts a service behind a name later
+  opencode-late:
+    image: mwaeckerlin/opencode:sandbox
+    environment:
+      OPENCODE_GATEWAY_URL: http://opencode-gateway:8080
+      OPENCODE_MODELS: test-model
+      OPENCODE_LISTEN_HOST: late-peer
+      OPENCODE_LISTEN_TIMEOUT: "300"
+    networks:
+      - agents
+
+  # any running container on the network agents, here the simulated MCP
+  # server of Gitea
+  late-peer:
+    image: mwaeckerlin/opencode-e2e-mcp-simulated
+    environment:
+      MCP_SIMULATED_FORGE: gitea
+    networks:
+      - agents
+
+  # an agent of the stack, on the network agents alone
+  # it starts once with the stack and waits; tests/run-e2e.sh runs every
+  # request in it with `exec`, as in the other clients below
+  agent-client:
+    image: mwaeckerlin/opencode:sandbox
+    entrypoint: ["sleep", "infinity"]
+    init: true
+    healthcheck:
+      disable: true
+    networks:
+      - agents
+
   # a sender of webhooks and of requests to Alertmanager and Grafana, on their
   # network; it holds the alert token, which the sandbox never sees
   alert-sender:
     image: mwaeckerlin/opencode:sandbox
-    entrypoint: ["/usr/bin/curl"]
-    command: ["--version"]
+    entrypoint: ["sleep", "infinity"]
+    init: true
+    healthcheck:
+      disable: true
     networks:
       - alerting
 
@@ -158,6 +261,8 @@ services:
       SUBSCRIPTION_URL: http://opencode-subscription:4096
       LOGIN_URL: http://proxy:8080/litellm/mysubs
       OPENCODE_E2E_SERVER_PASSWORD: ${OPENCODE_E2E_SERVER_PASSWORD}
+    entrypoint: ["sleep", "infinity"]
+    init: true
     networks:
       - web
 
@@ -165,8 +270,10 @@ services:
   # do: it reaches the OpenCode server over a network of its own and attaches
   delegating-agent:
     image: mwaeckerlin/opencode:sandbox
-    entrypoint: ["/usr/local/bin/opencode"]
-    command: ["--version"]
+    entrypoint: ["sleep", "infinity"]
+    init: true
+    healthcheck:
+      disable: true
     environment:
       OPENCODE_DISABLE_AUTOUPDATE: "true"
       OPENCODE_DISABLE_MODELS_FETCH: "true"
@@ -246,18 +353,30 @@ secrets:
     environment: OPENCODE_E2E_LITELLM_KEY
   hindsight_key:
     environment: OPENCODE_E2E_HINDSIGHT_KEY
+  mcp_github_token:
+    environment: OPENCODE_E2E_MCP_GITHUB_TOKEN
   server_password:
     environment: OPENCODE_E2E_SERVER_PASSWORD
 
 networks:
   sandbox:
     internal: true
+  # a fixed subnet, so opencode-vip holds a fixed address and its listen host
+  # can point at another address of the same subnet; containers without a
+  # fixed address get theirs from the upper half
   delegation:
     internal: true
+    ipam:
+      config:
+        - subnet: 10.250.77.0/24
+          ip_range: 10.250.77.128/25
   # the proxy, the browser and the three web interfaces, without internet access
   web:
     internal: true
-  # the senders of the alerts, Alertmanager, Grafana and the sandbox that takes them
+  # the senders of the alerts, Alertmanager, Grafana and the sandboxes that take them
   alerting:
+    internal: true
+  # the agents that share the central OpenCode without a password
+  agents:
     internal: true
   services:

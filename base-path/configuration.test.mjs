@@ -11,8 +11,11 @@ import crypto from "node:crypto";
 import {
   UPSTREAM_PORT,
   alertText,
+  parseAlertPort,
   parseBasePath,
   parseByteLimit,
+  listenAddresses,
+  parseListenHost,
   parseLoginUrl,
   parsePort,
   parseSessionTitle,
@@ -180,6 +183,51 @@ test("an alert without a message lists its alerts, other JSON and plain text sta
   assert.equal(alertText("  the login of mysubs/gpt-5 failed  \n", "text/plain"), "the login of mysubs/gpt-5 failed");
   assert.equal(alertText("{not json", "application/json"), "{not json");
   assert.equal(alertText("  \n", "text/plain", "https://litellm.example.com/mysubs"), "");
+});
+
+test("the alert port is a port of its own, unset or empty keeps the alerts on the port of the web interface", () => {
+  assert.equal(parseAlertPort(undefined, 4096), undefined);
+  assert.equal(parseAlertPort(" ", 4096), undefined);
+  assert.equal(parseAlertPort("4097", 4096), 4097);
+  for (const value of ["0", "65536", "http", "80a", "-1", "1.5"]) {
+    assert.throws(() => parseAlertPort(value, 4096), /OPENCODE_ALERT_PORT is .*; it must be a port number from 1 to 65535/, value);
+  }
+  assert.throws(() => parseAlertPort("4096", 4096), /OPENCODE_ALERT_PORT is 4096, the port of the web interface \(OPENCODE_PORT\); choose another port/);
+  assert.throws(() => parseAlertPort(String(UPSTREAM_PORT), 4096), /OPENCODE_ALERT_PORT is 14096, the port of OpenCode behind the front process/);
+});
+
+test("the listen host is a host name or an address, unset or empty listens on every address", () => {
+  assert.equal(parseListenHost(undefined), "");
+  assert.equal(parseListenHost(" "), "");
+  assert.equal(parseListenHost(" opencode-agents "), "opencode-agents");
+  assert.equal(parseListenHost("10.0.0.5"), "10.0.0.5");
+  for (const value of ["open code", "host/path", "http://opencode", "a;b", "x".repeat(254)]) {
+    assert.throws(() => parseListenHost(value), /OPENCODE_LISTEN_HOST is .*; it must be a host name or an address of the container/, value);
+  }
+});
+
+test("the listen host stands for the address of this container in its network, also where it resolves to the virtual address of a service", () => {
+  // the shape of os.networkInterfaces() in a container on three networks
+  const interfaces = {
+    lo: [{ address: "127.0.0.1", netmask: "255.0.0.0", family: "IPv4", internal: true }, { address: "::1", netmask: "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff", family: "IPv6", internal: true }],
+    eth0: [{ address: "10.0.1.5", netmask: "255.255.255.0", family: "IPv4", internal: false }],
+    eth1: [{ address: "172.18.0.3", netmask: "255.255.0.0", family: "IPv4", internal: false }],
+    eth2: [{ address: "10.0.2.7", netmask: "255.255.255.0", family: "IPv4", internal: false }],
+  };
+  // Compose: the alias resolves to the address of the container itself
+  assert.deepEqual(listenAddresses("opencode-agents", ["10.0.1.5"], interfaces), ["10.0.1.5"]);
+  // Swarm with endpoint_mode vip: the virtual address of the service, which
+  // no container holds, lies in the same network
+  assert.deepEqual(listenAddresses("opencode-agents", ["10.0.1.2"], interfaces), ["10.0.1.5"]);
+  // Swarm with endpoint_mode dnsrr: the addresses of every task
+  assert.deepEqual(listenAddresses("opencode-agents", ["10.0.1.9", "10.0.1.5"], interfaces), ["10.0.1.5"]);
+  // a loopback address stays, every container holds it
+  assert.deepEqual(listenAddresses("127.0.0.2", ["127.0.0.2"], interfaces), ["127.0.0.2"]);
+  // never the networks the name does not lie in
+  assert.deepEqual(listenAddresses("x", ["172.18.200.1"], interfaces), ["172.18.0.3"]);
+  assert.throws(() => listenAddresses("elsewhere", ["192.168.7.1"], interfaces),
+    /OPENCODE_LISTEN_HOST is "elsewhere", which resolves to 192\.168\.7\.1, in no network of this container/);
+  assert.throws(() => listenAddresses("none", [], interfaces), /resolves to no IPv4 address, in no network of this container/);
 });
 
 test("the web manifest names its icons and its start relative to itself", () => {

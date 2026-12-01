@@ -37,6 +37,10 @@ import {
   alertText,
   parseBasePath,
   parseByteLimit,
+  parseAlertPort,
+  parseListenHost,
+  parseListenTimeout,
+  resolveListenAddresses,
   parseLoginUrl,
   parsePort,
   parseSessionTitle,
@@ -260,6 +264,22 @@ async function relayAlert(request, response, { alerts, loginUrl }) {
   }
 }
 
+// The listener of OPENCODE_ALERT_PORT: /alert and nothing else, so a sender
+// on that port reaches no other route of OpenCode.
+export function createAlertServer({ alerts, loginUrl = "" }) {
+  return http.createServer((request, response) => {
+    if (pathOf(request.url) !== ALERT_PATH) {
+      request.resume();
+      sendJson(response, 404, { error: "this port answers /alert alone" });
+      return;
+    }
+    relayAlert(request, response, { alerts, loginUrl }).catch((error) => {
+      console.error(`opencode: alert failed: ${error.stack ?? error}`);
+      if (!response.headersSent) sendJson(response, 500, { error: "the alert could not be relayed", detail: error.message });
+    });
+  });
+}
+
 // basePath "" serves at the root; loginUrl "" shows no link; alerts, where
 // given, is { digest, maxBytes, session } and switches the alert relay on.
 export function createFrontServer({ basePath, loginUrl = "", alerts, host = "127.0.0.1", port = UPSTREAM_PORT }) {
@@ -401,6 +421,10 @@ async function main() {
   let digest;
   let maxBytes;
   let title;
+  let alertPort;
+  let listenHost;
+  let alertHost;
+  let listenTimeout;
   try {
     basePath = parseBasePath(process.env.OPENCODE_BASE_PATH);
     port = parsePort(process.env.OPENCODE_PORT);
@@ -408,13 +432,23 @@ async function main() {
     digest = parseTokenDigest(process.env.OPENCODE_ALERT_TOKEN_SHA256);
     maxBytes = parseByteLimit(process.env.OPENCODE_ALERT_MAX_BYTES);
     title = parseSessionTitle(process.env.OPENCODE_ALERT_SESSION_TITLE);
+    alertPort = parseAlertPort(process.env.OPENCODE_ALERT_PORT, port);
+    listenHost = parseListenHost(process.env.OPENCODE_LISTEN_HOST);
+    alertHost = parseListenHost(process.env.OPENCODE_ALERT_HOST, "OPENCODE_ALERT_HOST");
+    listenTimeout = parseListenTimeout(process.env.OPENCODE_LISTEN_TIMEOUT);
+    if (alertPort && !digest) {
+      throw new ConfigurationError("OPENCODE_ALERT_PORT is set without OPENCODE_ALERT_TOKEN_SHA256; the alert relay needs the digest of its token");
+    }
+    if (alertHost && !alertPort) {
+      throw new ConfigurationError("OPENCODE_ALERT_HOST is set without OPENCODE_ALERT_PORT; it names the network of the alert port of its own");
+    }
   } catch (error) {
     if (!(error instanceof ConfigurationError)) throw error;
     console.error(`opencode: configuration error: ${error.message}`);
     process.exit(1);
   }
 
-  const front = Boolean(basePath || loginUrl || digest);
+  const front = Boolean(basePath || loginUrl || digest || listenHost);
   const [command, ...prefix] = process.argv.length > 2 ? process.argv.slice(2) : ["/usr/local/bin/opencode"];
   const listen = front ? ["--hostname", "127.0.0.1", "--port", String(UPSTREAM_PORT)] : ["--hostname", "0.0.0.0", "--port", String(port)];
   const child = spawn(command, [...prefix, "web", ...listen], { stdio: "inherit" });
@@ -440,17 +474,42 @@ async function main() {
     await new Promise((resolve) => setTimeout(resolve, 250));
   }
   const alerts = digest ? { digest, maxBytes, session: alertSession({ title }) } : undefined;
-  server = createFrontServer({ basePath, loginUrl, alerts });
-  server.on("error", (error) => {
-    console.error(`opencode: port ${port} cannot be opened: ${error.message}`);
-    child.kill("SIGTERM");
-    process.exit(1);
-  });
-  server.listen(port, "0.0.0.0", () => {
-    console.log(basePath ? `opencode: serving below ${basePath}/ on port ${port}` : `opencode: serving at the root on port ${port}`);
-    if (loginUrl) console.log(`opencode: the web interface links to the subscription login ${loginUrl}`);
-  });
-  if (alerts) await prepareAlertSession(alerts.session, `${basePath}${ALERT_PATH}`);
+  // the addresses of this container in the networks of a name, resolved once;
+  // a name that resolves to nothing or into no network stops the start
+  const addressesOf = async (name, setting) => {
+    try {
+      const { resolved, addresses } = await resolveListenAddresses(name, setting, listenTimeout);
+      console.log(`opencode: ${setting} ${name} resolves to ${resolved.join(", ")}`);
+      return addresses;
+    } catch (error) {
+      if (!(error instanceof ConfigurationError)) throw error;
+      console.error(`opencode: configuration error: ${error.message}`);
+      child.kill("SIGTERM");
+      process.exit(1);
+    }
+  };
+  // the web interface on every address, or on the addresses of this container
+  // in the networks of OPENCODE_LISTEN_HOST and the loopback address of the
+  // health check; the alert port on every address, or on the addresses of
+  // this container in the networks of OPENCODE_ALERT_HOST alone
+  const addresses = listenHost ? [...new Set([...(await addressesOf(listenHost, "OPENCODE_LISTEN_HOST")), "127.0.0.1"])] : ["0.0.0.0"];
+  const alertAddresses = alertHost ? await addressesOf(alertHost, "OPENCODE_ALERT_HOST") : ["0.0.0.0"];
+  const servers = addresses.map(() => createFrontServer({ basePath, loginUrl, alerts: alertPort ? undefined : alerts }));
+  const alertServers = alertPort ? alertAddresses.map(() => createAlertServer({ alerts, loginUrl })) : [];
+  server = { close: () => [...servers, ...alertServers].forEach((each) => each.close()) };
+  const opened = (each, what) =>
+    each.on("error", (error) => {
+      console.error(`opencode: ${what} cannot be opened: ${error.message}`);
+      child.kill("SIGTERM");
+      process.exit(1);
+    });
+  servers.forEach((each, index) => opened(each, `port ${port} on ${addresses[index]}`).listen(port, addresses[index]));
+  const where = listenHost ? ` on ${addresses.join(", ")}` : "";
+  console.log(basePath ? `opencode: serving below ${basePath}/ on port ${port}${where}` : `opencode: serving at the root on port ${port}${where}`);
+  if (loginUrl) console.log(`opencode: the web interface links to the subscription login ${loginUrl}`);
+  alertServers.forEach((each, index) => opened(each, `the alert port ${alertPort} on ${alertAddresses[index]}`).listen(alertPort, alertAddresses[index]));
+  if (alertHost) console.log(`opencode: the alert port ${alertPort} answers on ${alertAddresses.join(", ")}`);
+  if (alerts) await prepareAlertSession(alerts.session, alertPort ? `port ${alertPort}${ALERT_PATH}` : `${basePath}${ALERT_PATH}`);
 }
 
 // The alert session exists from the start. OpenCode answers its health check

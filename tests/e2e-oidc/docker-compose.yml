@@ -1,0 +1,120 @@
+# Stack of tests/run-oidc-e2e.sh: mwaeckerlin/reverse-proxy signs in every
+# request to OpenCode through an oauth2-proxy and exempts the alert relay, as
+# the README shows, at the root of opencode.example.com and below the base
+# path /opencode of swarm.example.com. The identity provider is not part of
+# the stack: the oauth2-proxy finds it without discovery, and the test ends
+# where the oauth2-proxy sends the browser to it. The alert token, the client
+# secret and the cookie secret are test values of this stack only.
+name: opencode-e2e-oidc
+
+x-sandbox: &sandbox
+  image: mwaeckerlin/opencode:sandbox
+
+services:
+  # without keys and without a reachable LiteLLM: the test makes no model call
+  opencode-gateway:
+    image: mwaeckerlin/opencode:gateway
+    networks:
+      - sandbox
+
+  # no server password: the sign-in at the identity provider is the only one
+  opencode-root:
+    <<: *sandbox
+    environment:
+      OPENCODE_GATEWAY_URL: http://opencode-gateway:8080
+      OPENCODE_MODELS: test-model
+      OPENCODE_ALERT_TOKEN_SHA256: ${OPENCODE_E2E_ALERT_TOKEN_SHA256}
+      OPENCODE_LISTEN_HOST: opencode-root-proxy
+    networks:
+      sandbox: {}
+      proxy-opencode:
+        aliases: [opencode-root-proxy]
+
+  opencode-below:
+    <<: *sandbox
+    environment:
+      OPENCODE_GATEWAY_URL: http://opencode-gateway:8080
+      OPENCODE_MODELS: test-model
+      OPENCODE_BASE_PATH: /opencode
+      OPENCODE_ALERT_TOKEN_SHA256: ${OPENCODE_E2E_ALERT_TOKEN_SHA256}
+      OPENCODE_LISTEN_HOST: opencode-below-proxy
+    networks:
+      sandbox: {}
+      proxy-opencode:
+        aliases: [opencode-below-proxy]
+
+  reverse-proxy:
+    image: mwaeckerlin/reverse-proxy
+    environment:
+      DHPARAM: "512"
+      FORWARD: |-
+        opencode.example.com        opencode-root:4096
+        opencode.example.com/alert  opencode-root:4096
+        swarm.example.com/opencode        opencode-below:4096
+        swarm.example.com/opencode/alert  opencode-below:4096
+      OIDC_AUTH: |-
+        opencode.example.com        oauth2-proxy:4180
+        opencode.example.com/alert  off
+        swarm.example.com/opencode        oauth2-proxy:4180
+        swarm.example.com/opencode/alert  off
+    networks:
+      proxy-oauth2: {}
+      proxy-opencode: {}
+      clients:
+        aliases: [opencode.example.com, swarm.example.com]
+
+  oauth2-proxy:
+    image: quay.io/oauth2-proxy/oauth2-proxy:latest
+    user: "65532:65532"
+    environment:
+      OAUTH2_PROXY_PROVIDER: oidc
+      OAUTH2_PROXY_OIDC_ISSUER_URL: http://auth.example.com/application/o/opencode/
+      OAUTH2_PROXY_SKIP_OIDC_DISCOVERY: "true"
+      OAUTH2_PROXY_LOGIN_URL: http://auth.example.com/application/o/authorize/
+      OAUTH2_PROXY_REDEEM_URL: http://auth.example.com/application/o/token/
+      OAUTH2_PROXY_OIDC_JWKS_URL: http://auth.example.com/application/o/opencode/jwks/
+      OAUTH2_PROXY_CLIENT_ID: opencode
+      OAUTH2_PROXY_CLIENT_SECRET_FILE: /run/secrets/oidc_client_secret
+      OAUTH2_PROXY_COOKIE_SECRET_FILE: /run/secrets/oidc_cookie_secret
+      OAUTH2_PROXY_HTTP_ADDRESS: 0.0.0.0:4180
+      OAUTH2_PROXY_REVERSE_PROXY: "true"
+      OAUTH2_PROXY_SET_XAUTHREQUEST: "true"
+      OAUTH2_PROXY_UPSTREAMS: static://202
+      OAUTH2_PROXY_EMAIL_DOMAINS: "*"
+      OAUTH2_PROXY_SCOPE: openid email profile
+      OAUTH2_PROXY_CODE_CHALLENGE_METHOD: S256
+      OAUTH2_PROXY_SKIP_PROVIDER_BUTTON: "true"
+      OAUTH2_PROXY_SESSION_COOKIE_MINIMAL: "true"
+      # the stack serves plain HTTP
+      OAUTH2_PROXY_COOKIE_SECURE: "false"
+    secrets:
+      - oidc_client_secret
+      - oidc_cookie_secret
+    networks:
+      - proxy-oauth2
+
+  # the browser and the senders of alerts; it reaches the reverse proxy alone
+  client:
+    <<: *sandbox
+    entrypoint: ["sleep", "infinity"]
+    init: true
+    healthcheck:
+      disable: true
+    networks:
+      - clients
+
+secrets:
+  oidc_client_secret:
+    environment: OPENCODE_E2E_OIDC_CLIENT_SECRET
+  oidc_cookie_secret:
+    environment: OPENCODE_E2E_OIDC_COOKIE_SECRET
+
+networks:
+  sandbox:
+    internal: true
+  proxy-opencode:
+    internal: true
+  proxy-oauth2:
+    internal: true
+  clients:
+    internal: true

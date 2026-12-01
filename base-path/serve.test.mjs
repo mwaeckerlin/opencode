@@ -14,7 +14,7 @@ import zlib from "node:zlib";
 import crypto from "node:crypto";
 
 import { UPSTREAM_PORT } from "./configuration.mjs";
-import { alertSession, createFrontServer, kindOf, prepareAlertSession } from "./serve.mjs";
+import { alertSession, createAlertServer, createFrontServer, kindOf, prepareAlertSession } from "./serve.mjs";
 
 const SERVE = fileURLToPath(new URL("./serve.mjs", import.meta.url));
 const fixture = (name) => fs.readFileSync(new URL(`./fixtures/${name}`, import.meta.url), "utf8");
@@ -374,6 +374,66 @@ test("an alert while OpenCode does not answer gives 502 with the cause", async (
   assert.deepEqual(await response.json(), { error: "OpenCode does not answer", detail: "ECONNREFUSED" });
 });
 
+test("the alert port answers /alert and 404 for every other path, which never reaches OpenCode", async (t) => {
+  const { seen, session } = await alertStack(t);
+  const digest = crypto.createHash("sha256").update("alert-token-of-the-test").digest("hex");
+  const alertServer = createAlertServer({ alerts: { digest, maxBytes: 1048576, session }, loginUrl: LOGIN });
+  await new Promise((resolve) => alertServer.listen(0, "127.0.0.1", resolve));
+  t.after(() => alertServer.close());
+  const url = `http://127.0.0.1:${alertServer.address().port}`;
+  assert.equal((await fetch(`${url}/alert`, { method: "POST", headers: BEARER, body: GRAFANA })).status, 200);
+  assert.equal((await fetch(`${url}/alert`, { method: "POST", body: GRAFANA })).status, 401);
+  const before = seen.authorization.length;
+  for (const [method, path] of [["GET", "/session"], ["POST", "/session"], ["GET", "/global/health"], ["GET", "/"], ["GET", "/opencode/alert"], ["GET", "/alerts"]]) {
+    const response = await fetch(url + path, { method, headers: BEARER, body: method === "POST" ? "{}" : undefined });
+    assert.equal(response.status, 404, `${method} ${path}`);
+    assert.deepEqual(await response.json(), { error: "this port answers /alert alone" });
+  }
+  assert.equal(seen.authorization.length, before, "a path other than /alert reached OpenCode");
+  assert.match(seen.messages[0].body.parts[0].text, /Sign in to the subscriptions again: https:\/\/swarm-01\/litellm\/mysubs$/);
+});
+
+test("the front process with an alert port serves alerts there, and the port of the web interface passes /alert on to OpenCode", async (t) => {
+  const [port, alertPort] = [await freePort(), await freePort()];
+  const front = startFront({ OPENCODE_ALERT_TOKEN_SHA256: crypto.createHash("sha256").update("x").digest("hex"), OPENCODE_PORT: String(port), OPENCODE_ALERT_PORT: String(alertPort) });
+  t.after(() => front.child.kill("SIGTERM"));
+  const answer = await until(async () => (await fetch(`http://127.0.0.1:${port}/alert`, { method: "POST", body: "x" })).json(), "no answer on the port of the web interface");
+  assert.equal(answer.url, "/alert");
+  assert.equal((await until(() => fetch(`http://127.0.0.1:${alertPort}/alert`, { method: "POST", body: "x" }), "no answer on the alert port")).status, 401);
+  assert.equal((await fetch(`http://127.0.0.1:${alertPort}/session`)).status, 404);
+});
+
+test("with a listen host the web interface answers on its addresses and the loopback address, and on no other", async (t) => {
+  // every address of 127.0.0.0/8 belongs to the loopback interface: 127.0.0.2
+  // stands for the network of the agents, 127.0.0.3 for another network
+  const port = await freePort();
+  const front = startFront({ OPENCODE_LISTEN_HOST: "127.0.0.2", OPENCODE_PORT: String(port) });
+  t.after(() => front.child.kill("SIGTERM"));
+  const answer = await until(async () => (await fetch(`http://127.0.0.2:${port}/session`)).json(), "no answer on 127.0.0.2");
+  assert.equal(answer.url, "/session");
+  assert.equal((await (await fetch(`http://127.0.0.1:${port}/session`)).json()).url, "/session");
+  await assert.rejects(fetch(`http://127.0.0.3:${port}/session`), /fetch failed/);
+  assert.match(front.output(), new RegExp(`opencode: serving at the root on port ${port} on 127\\.0\\.0\\.2, 127\\.0\\.0\\.1`));
+});
+
+test("with an alert host the alert port answers on its addresses alone, and the web interface stays on every address", async (t) => {
+  // 127.0.0.2 stands for the network of Alertmanager and Grafana, 127.0.0.1
+  // and 127.0.0.3 for the networks of the sandbox and the agents
+  const [port, alertPort] = [await freePort(), await freePort()];
+  const front = startFront({
+    OPENCODE_ALERT_TOKEN_SHA256: crypto.createHash("sha256").update("x").digest("hex"),
+    OPENCODE_PORT: String(port), OPENCODE_ALERT_PORT: String(alertPort), OPENCODE_ALERT_HOST: "127.0.0.2",
+  });
+  t.after(() => front.child.kill("SIGTERM"));
+  const refused = await until(() => fetch(`http://127.0.0.2:${alertPort}/alert`, { method: "POST", body: "x" }), "no answer on 127.0.0.2");
+  assert.equal(refused.status, 401);
+  for (const other of ["127.0.0.1", "127.0.0.3"]) {
+    await assert.rejects(fetch(`http://${other}:${alertPort}/alert`, { method: "POST", body: "x" }), /fetch failed/, other);
+  }
+  assert.equal((await (await fetch(`http://127.0.0.3:${port}/session`)).json()).url, "/session");
+  assert.match(front.output(), new RegExp(`opencode: the alert port ${alertPort} answers on 127\\.0\\.0\\.2`));
+});
+
 test("the alert session is searched again until OpenCode answers its first session request", async (t) => {
   // OpenCode as it starts: the health check answers, the first session
   // requests do not, then the sessions answer
@@ -490,13 +550,33 @@ test("a wrong setting stops the start with a message that names it", async () =>
     [{ OPENCODE_ALERT_TOKEN_SHA256: "the token itself" }, /opencode: configuration error: OPENCODE_ALERT_TOKEN_SHA256 is "the token itself"; it must be the SHA-256 digest/],
     [{ OPENCODE_BASE_PATH: "/opencode", OPENCODE_ALERT_SESSION_TITLE: "a\nb" }, /OPENCODE_ALERT_SESSION_TITLE is "a\\nb"/],
     [{ OPENCODE_BASE_PATH: "/opencode", OPENCODE_ALERT_MAX_BYTES: "1MB" }, /OPENCODE_ALERT_MAX_BYTES is "1MB"/],
+    [{ OPENCODE_ALERT_PORT: "4097" }, /OPENCODE_ALERT_PORT is set without OPENCODE_ALERT_TOKEN_SHA256/],
+    [{ OPENCODE_BASE_PATH: "/opencode", OPENCODE_ALERT_PORT: "4096" }, /OPENCODE_ALERT_PORT is 4096, the port of the web interface/],
+    [{ OPENCODE_LISTEN_HOST: "open code" }, /OPENCODE_LISTEN_HOST is "open code"/],
+    [{ OPENCODE_LISTEN_HOST: "no-such-host.invalid", OPENCODE_LISTEN_TIMEOUT: "1" }, /OPENCODE_LISTEN_HOST is "no-such-host.invalid", which names no address of this container within OPENCODE_LISTEN_TIMEOUT=1 seconds/],
+    [{ OPENCODE_LISTEN_HOST: "opencode-agents", OPENCODE_LISTEN_TIMEOUT: "2m" }, /OPENCODE_LISTEN_TIMEOUT is "2m"; it must be a number of seconds from 1 to 99999/],
+    [{ OPENCODE_BASE_PATH: "/opencode", OPENCODE_ALERT_HOST: "opencode-alerting" }, /OPENCODE_ALERT_HOST is set without OPENCODE_ALERT_PORT/],
+    [{ OPENCODE_BASE_PATH: "/opencode", OPENCODE_ALERT_HOST: "open code" }, /OPENCODE_ALERT_HOST is "open code"/],
+    [{ OPENCODE_ALERT_TOKEN_SHA256: "0".repeat(64), OPENCODE_ALERT_PORT: "4097", OPENCODE_ALERT_HOST: "no-such-host.invalid", OPENCODE_LISTEN_TIMEOUT: "1" }, /OPENCODE_ALERT_HOST is "no-such-host.invalid", which names no address of this container within OPENCODE_LISTEN_TIMEOUT=1 seconds/],
     [{ OPENCODE_BASE_PATH: "opencode" }, /opencode: configuration error: OPENCODE_BASE_PATH is "opencode"; it must be a path such as \/opencode/],
     [{ OPENCODE_BASE_PATH: "/open code" }, /OPENCODE_BASE_PATH is "\/open code"/],
     [{ OPENCODE_BASE_PATH: "/x/../y" }, /OPENCODE_BASE_PATH is "\/x\/..\/y"/],
     [{ OPENCODE_BASE_PATH: "/opencode", OPENCODE_PORT: String(UPSTREAM_PORT) }, /OPENCODE_PORT is 14096, the port OpenCode itself listens on/],
   ]) {
-    const { code, output } = await startFront(env).exit;
-    assert.equal(code, 1, output);
-    assert.match(output, message);
+    // A setting that is not refused starts the front process, which then runs
+    // on and sends no event; it gets 5s to stop, far above the 2.7s twelve
+    // refusals took together (measured 2026-11-03) and the 1 to 2s of a name
+    // that never resolves within OPENCODE_LISTEN_TIMEOUT=1, so the test fails
+    // on its own instead of holding the whole file in its limit of 30s.
+    const front = startFront(env);
+    let timer;
+    const result = await Promise.race([front.exit, new Promise((resolve) => { timer = setTimeout(() => resolve(undefined), 5000); })]);
+    clearTimeout(timer);
+    if (!result) {
+      front.child.kill("SIGTERM");
+      assert.fail(`the start went on with ${JSON.stringify(env)} instead of stopping with ${message}: ${front.output()}`);
+    }
+    assert.equal(result.code, 1, result.output);
+    assert.match(result.output, message);
   }
 });

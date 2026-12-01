@@ -79,8 +79,16 @@ def settled(page, requested, timeout=60):
 
 
 # the engines every test that opens a page runs in; ENGINES of the browser
-# container names them, comma separated
+# container names them, comma separated; a test module that names ENGINES of
+# its own runs in those of them alone, so one call of pytest runs every module
+# and every engine starts once
 ENGINES = [engine for engine in os.environ.get("ENGINES", "chromium,firefox").split(",") if engine]
+
+
+def pytest_generate_tests(metafunc):
+    if "browser" in metafunc.fixturenames:
+        wanted = getattr(metafunc.module, "ENGINES", ENGINES)
+        metafunc.parametrize("browser", [engine for engine in ENGINES if engine in wanted], indirect=True, scope="session")
 
 
 @pytest.fixture(scope="session")
@@ -89,7 +97,8 @@ def playwright_driver():
         yield driver
 
 
-@pytest.fixture(scope="session", params=ENGINES)
+# one browser per engine for the whole session, opened once
+@pytest.fixture(scope="session")
 def browser(request, playwright_driver):
     engine = getattr(playwright_driver, request.param).launch()
     yield engine
