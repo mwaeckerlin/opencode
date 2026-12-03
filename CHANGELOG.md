@@ -1,4 +1,12 @@
-# Changelog
+- 2026-12-03 **1.0.6**
+    - Tests build private images and keep checkout locks through cleanup. Ownership checks preserve foreign or unlabelled containers, idle volumes and networks, and report failed discovery or cleanup.
+    - Negative checks distinguish measured credential, network and session absence from failed commands. Delegation refusal requires an independently observed authentication response, and failed restarts or DNS resets fail their dependent checks.
+    - Image probes are cleaned up after interruption, and interpreter failures no longer count as proof that a program is missing. The separate Swarm runner selects the project's sandbox Dockerfile explicitly.
+    - The guide separates agent use, administration and development, preserves the alert-context and credential-scope requirements, and documents the actual test groups and server API.
+    - Alerts and the message after a failed subscription model end with «Sign in again:» and the address of the login page; before, the line read «Sign in to the subscriptions again:».
+    - Tests: a browser test opens the alert session in the web interface, checks that the whole line with the login address is visible, and saves a picture of it with a record of the image, the test and the sources it shows; a picture whose sources changed during the run is marked as not current and fails the test.
+    - Tests: `npm run test:audit` checks the Python packages of the browser tests with pip-audit and keeps the report.
+    - Tests: a second interruption no longer stops the removal of the test containers and images, and another test run of the same checkout is refused until that removal has ended.
 
 - 2026-12-01 **1.0.5**
     - OpenCode works with the tools of GitHub, Gitea and GitLab through their MCP servers: the gateway forwards `/mcp/github`, `/mcp/gitea` and `/mcp/gitlab` where `MCP_GITHUB_URL`, `MCP_GITEA_URL` or `MCP_GITLAB_URL` is set, with the token of that MCP server where one is set, and the sandbox names them in `OPENCODE_GATEWAY_MCP_SERVERS`; the sandbox holds no token, and a forge that is not set answers 404 and never reaches Hindsight

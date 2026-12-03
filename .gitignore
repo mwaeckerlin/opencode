@@ -2,3 +2,5 @@ node_modules
 # credentials of the test environment
 .env
 **/.env
+# what the test runs leave, such as the picture of the alert session and its record
+build/

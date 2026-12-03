@@ -6,14 +6,17 @@
 # /opencode. The stack holds no identity provider, so the test ends where the
 # oauth2-proxy sends the browser to it.
 #
-# Usage: tests/run-oidc-e2e.sh   (after `npm run build`; needs
+# Usage: tests/run-oidc-e2e.sh   (builds the images under test; needs
 #                                 mwaeckerlin/reverse-proxy with OIDC_AUTH)
 
 set -uo pipefail
 # the default webhook payload of the Grafana documentation
 GRAFANA_ALERT=$(< "$(dirname "$(dirname "$0")")/base-path/fixtures/grafana-webhook.json")
+# the stack belongs to the checkout (tests/stack.sh)
+source "$(dirname "$0")/stack.sh"
 source "$(dirname "$0")/e2e-common.sh"
 cd "$(dirname "$0")/e2e-oidc"
+stack_use opencode-e2e-oidc
 
 # the senders hold the token, the sandboxes only its digest
 ALERT_TOKEN="e2e-alert-token-of-the-oidc-stack"
@@ -30,9 +33,10 @@ FAIL=0
 _pass() { PASS=$((PASS + 1)); echo "  PASS  $1"; }
 _fail() { FAIL=$((FAIL + 1)); echo "  FAIL  $1: $2"; }
 
-cleanup() { "${COMPOSE[@]}" down -v --remove-orphans > /dev/null 2>&1; }
-trap cleanup EXIT
-cleanup
+stack_start
+# the stack is removed at the end, also when the run failed; a removal that
+# fails fails a successful run
+trap stack_exit EXIT
 
 # a request of the browser or of a sender, which reach the reverse proxy alone
 client() {
@@ -40,6 +44,7 @@ client() {
 }
 
 echo "==> OpenCode behind the OIDC sign-in of mwaeckerlin/reverse-proxy"
+"${COMPOSE[@]}" build opencode-gateway opencode-root || exit 1
 "${COMPOSE[@]}" up -d || exit 1
 for service in opencode-root opencode-below; do
     wait_healthy "${service}" && _pass "${service}_healthy" || _fail "${service}_healthy" "port 4096 does not answer"
@@ -57,7 +62,7 @@ for entry in "root http://opencode.example.com:8080 /alert opencode-root /alert"
         "base_path http://swarm.example.com:8080/opencode /opencode/alert opencode-below /opencode/alert"; do
     read -r name public alert service reported <<< "${entry}"
     host="${public%/opencode}"
-    sandbox=$("${COMPOSE[@]}" ps -q "${service}")
+    sandbox=$(stack_container "${service}") || _fail "${name}_container" "see above"
 
     # the page and the API of OpenCode send the browser to the identity
     # provider, with the authorization code flow and PKCE

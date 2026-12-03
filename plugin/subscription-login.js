@@ -32,7 +32,7 @@ function notice(error, model, url, prefix) {
   if (!model || model.providerID !== PROVIDER || !String(model.modelID ?? "").startsWith(prefix)) return "";
   if (!error || error.name === "MessageAbortedError") return "";
   const cause = typeof error.data?.message === "string" && error.data.message ? `: ${error.data.message}` : "";
-  return `The subscription model ${model.modelID} failed${cause}\n\nSign in to the subscriptions again: ${url}`;
+  return `The subscription model ${model.modelID} failed${cause}\n\nSign in again: ${url}`;
 }
 
 export const SubscriptionLogin = async ({ client }) => {

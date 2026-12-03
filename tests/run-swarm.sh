@@ -6,23 +6,25 @@
 # cases. The script prints what the name resolves to and the addresses of the
 # task, then asks the web interface from a container on that network.
 #
-# Usage: tests/run-swarm.sh   (after `npm run build`)
+# Usage: tests/run-swarm.sh   (builds the image under test)
 set -uo pipefail
+# the stack belongs to the checkout (tests/stack.sh)
+source "$(dirname "$0")/stack.sh"
 cd "$(dirname "$0")/swarm"
+stack_use opencode-swarm
 
 COMPOSE=(docker compose -f docker-compose.yml)
-IMAGE=mwaeckerlin/opencode:sandbox
+IMAGE="${E2E_IMAGE_SANDBOX}"
 PASS=0
 FAIL=0
 declare -a FAILED_NAMES
 _pass() { PASS=$((PASS + 1)); echo "  PASS  $1"; }
 _fail() { FAIL=$((FAIL + 1)); FAILED_NAMES+=("$1"); echo "  FAIL  $1: $2"; }
 
-cleanup() {
-    "${COMPOSE[@]}" down -v --remove-orphans > /dev/null 2>&1 || true
-}
-trap cleanup EXIT
-cleanup
+stack_start
+# the stack and the image are removed at the end, also when the run failed; a
+# removal that fails fails a successful run
+trap stack_exit EXIT
 
 # the docker command of the daemon of this stack
 inner() {
@@ -30,6 +32,11 @@ inner() {
 }
 
 echo "==> OpenCode in a Swarm"
+# the runner stands in tests/swarm, so the Dockerfile is named by its full path
+if ! docker build --quiet --file "${STACK_ROOT}/Dockerfile.sandbox" --tag "${IMAGE}" "${STACK_ROOT}" > /dev/null; then
+    _fail "swarm_image_built" "${IMAGE} could not be built"
+    exit 1
+fi
 if ! "${COMPOSE[@]}" up -d --wait --wait-timeout 180 dind; then
     _fail "swarm_daemon_ready" "the daemon of the stack did not answer"
     "${COMPOSE[@]}" logs --tail 40 dind

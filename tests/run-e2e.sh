@@ -7,12 +7,14 @@
 # Alertmanager and a real Grafana into its alert session, and posts the login
 # link when a subscription model fails at a simulated OpenAI.
 #
-# Usage: tests/run-e2e.sh   (after `npm run build`; needs mwaeckerlin/hindsight
-#                            and mwaeckerlin/mcp-github)
+# Usage: tests/run-e2e.sh [--keep] [--reuse]   (builds the images under test;
+#                            needs mwaeckerlin/hindsight and mwaeckerlin/mcp-github)
 
 set -uo pipefail
 # the default webhook payload of the Grafana documentation
 GRAFANA_ALERT=$(< "$(dirname "$(dirname "$0")")/base-path/fixtures/grafana-webhook.json")
+# the stack belongs to the checkout (tests/stack.sh)
+source "$(dirname "$0")/stack.sh"
 source "$(dirname "$0")/e2e-common.sh"
 cd "$(dirname "$0")/e2e"
 
@@ -26,17 +28,24 @@ ALERT_TOKEN="${OPENCODE_E2E_ALERT_TOKEN}"
 OPENCODE_E2E_ALERT_TOKEN_SHA256=$(printf '%s' "${ALERT_TOKEN}" | sha256sum | cut -d ' ' -f 1)
 export OPENCODE_E2E_ALERT_TOKEN_SHA256
 export OPENCODE_E2E_GRAFANA_PASSWORD="e2e-grafana-password-of-the-test-stack"
-LOGIN_URL="http://proxy:8080/litellm/mysubs"
+# the login page: the stack gives it to the plugin and the front process as
+# LITELLM_SUBSCRIPTION_LOGIN_URL, and to the browser suite as LOGIN_URL
+export OPENCODE_E2E_LOGIN_URL="http://proxy:8080/litellm/mysubs"
+# the line of the login link that the plugin and the alert relay post, the one
+# definition of the checks that it stands and that it does not
+LOGIN_LINE="Sign in again: ${OPENCODE_E2E_LOGIN_URL}"
 COMPOSE=(docker compose -f docker-compose.yml)
+# where a green browser suite leaves the picture of the alert session and its record
+SCREENSHOT_DIR="${SCREENSHOT_DIR:-${STACK_ROOT}/build/screenshots}"
 PASS=0
 FAIL=0
 
 _pass() { PASS=$((PASS + 1)); echo "  PASS  $1"; }
 _fail() { FAIL=$((FAIL + 1)); echo "  FAIL  $1: $2"; }
 
-# --keep leaves the stack running at the end; --reuse starts from a stack a
-# run with --keep left, and `up -d` replaces only the containers whose image
-# changed since, so the services that did not change keep running
+# --keep leaves the stack and its images at the end; --reuse starts from a
+# stack a run with --keep left, and `up -d` replaces only the containers whose
+# image changed since, so the services that did not change keep running
 KEEP=""
 REUSE=""
 for argument in "$@"; do
@@ -46,9 +55,16 @@ for argument in "$@"; do
         *) echo "usage: tests/run-e2e.sh [--keep] [--reuse]" >&2; exit 2 ;;
     esac
 done
-cleanup() { "${COMPOSE[@]}" down -v --remove-orphans > /dev/null 2>&1; }
-[[ -n "${KEEP}" ]] || trap cleanup EXIT
-[[ -n "${REUSE}" ]] || cleanup
+stack_use opencode-e2e
+VIP_ADDRESS="${E2E_DELEGATION_PREFIX}.20"
+if [[ -n "${REUSE}" ]]; then
+    stack_owned || exit 1
+else
+    stack_start
+fi
+# the stack is removed at the end, also when the run failed; a removal that
+# fails fails a successful run
+[[ -n "${KEEP}" ]] || trap stack_exit EXIT
 
 # LiteLLM has no health check of its own; its readiness endpoint answers once
 # the configuration is loaded
@@ -65,16 +81,28 @@ wait_litellm() {
 }
 
 echo "==> OpenCode end to end"
+# the inputs of the picture of the alert session, before the build: the record
+# of the picture compares them with those at the end
+mkdir -p "${SCREENSHOT_DIR}"
+rm -f "${SCREENSHOT_DIR}/opencode-login-link.inputs.json"
+(cd "${STACK_ROOT}" && python3 tests/screenshot-provenance.py inputs "${SCREENSHOT_DIR}/opencode-login-link.inputs.json") \
+    || echo "FAIL  the inputs of the picture of the alert session could not be hashed"
+# the simulated MCP server is built on the gateway image of this build
+"${COMPOSE[@]}" build opencode-gateway opencode-sandbox || exit 1
 "${COMPOSE[@]}" build proxy browser mcp-gitea-simulated || exit 1
 "${COMPOSE[@]}" up -d litellm openai-simulated hindsight mcp-github mcp-gitea-simulated opencode-gateway opencode-sandbox opencode-base-path opencode-subscription opencode-isolated opencode-vip proxy alertmanager grafana \
     agent-client alert-sender delegating-agent browser || exit 1
 wait_healthy hindsight || { _fail "hindsight_healthy" "see log"; exit 1; }
 wait_healthy opencode-gateway || { _fail "gateway_healthy" "see log"; exit 1; }
 wait_litellm || { _fail "litellm_ready" "see log"; exit 1; }
-wait_healthy mcp-github || _fail "mcp_github_healthy" "see log"
+if wait_healthy mcp-github; then
+    _pass "mcp_github_healthy"
+else
+    _fail "mcp_github_healthy" "see log"
+fi
 wait_healthy opencode-sandbox && _pass "sandbox_web_interface_healthy" || _fail "sandbox_web_interface_healthy" "port 4096 does not answer"
 
-SANDBOX=$("${COMPOSE[@]}" ps -q opencode-sandbox)
+SANDBOX=$(stack_container opencode-sandbox) || _fail "sandbox_container" "see above"
 
 # the web interface answers the browser with the password, and refuses without
 if docker exec "${SANDBOX}" curl -fsS -m 10 -o /dev/null -u "opencode:${OPENCODE_E2E_SERVER_PASSWORD}" http://localhost:4096/; then
@@ -94,10 +122,20 @@ if grep -q "> build · test-model" <<< "${ATTACHED}"; then
 else
     _fail "delegating_agent_attaches" "$(tail -n 20 <<< "${ATTACHED}")"
 fi
+# the refusal counts only where it was observed: opencode run ends with an
+# error and does not start the model, and the server answers the same agent
+# without the password with 401; an exec that failed shows neither
 REFUSED=$("${COMPOSE[@]}" exec -T delegating-agent \
     /usr/local/bin/opencode run --attach http://opencode-sandbox:4096 --model litellm/test-model "Say hello" 2>&1)
+CODE=$?
+ANSWERED=$("${COMPOSE[@]}" exec -T delegating-agent curl -s -o /dev/null -m 30 -w '%{http_code}' http://opencode-sandbox:4096/session 2>&1)
+ANSWERED_CODE=$?
 if grep -q "test-model" <<< "${REFUSED}"; then
     _fail "delegation_refused_without_password" "the server took the task without the password"
+elif [[ ${CODE} -eq 0 ]]; then
+    _fail "delegation_refused_without_password" "opencode run ended with 0 without the password: $(tail -n 5 <<< "${REFUSED}")"
+elif [[ ${ANSWERED_CODE} -ne 0 || "${ANSWERED}" != "401" ]]; then
+    _fail "delegation_refused_without_password" "no refusal was observed: the server answered «${ANSWERED}» (curl ended with ${ANSWERED_CODE}), opencode run ended with ${CODE}: $(tail -n 5 <<< "${REFUSED}")"
 else
     _pass "delegation_refused_without_password"
 fi
@@ -232,26 +270,23 @@ for name in litellm hindsight mcp-github; do
         hindsight) key="${OPENCODE_E2E_HINDSIGHT_KEY}" ;;
         mcp-github) key="${OPENCODE_E2E_MCP_GITHUB_TOKEN}" ;;
     esac
-    if docker exec "${SANDBOX}" env | grep -q "${key}"; then
-        _fail "no_${name}_key_in_sandbox" "the key stands in the environment"
-    elif docker exec "${SANDBOX}" /entrypoint.sh --print-config | grep -q "${key}"; then
-        _fail "no_${name}_key_in_sandbox" "the key stands in the configuration"
-    elif docker exec "${SANDBOX}" grep -rqs "${key}" /run /etc /home /tmp /workspace 2> /dev/null; then
-        _fail "no_${name}_key_in_sandbox" "the key stands in a file"
-    else
-        _pass "no_${name}_key_in_sandbox"
-    fi
+    REASON=$(absent_in "${SANDBOX}" "${key}" config /run /etc /home /tmp /workspace)
+    case $? in
+        0) _pass "no_${name}_key_in_sandbox" ;;
+        1) _fail "no_${name}_key_in_sandbox" "the key: ${REASON}" ;;
+        *) _fail "no_${name}_key_in_sandbox" "${REASON}" ;;
+    esac
 done
 
 # the sandbox reaches LiteLLM, Hindsight and the MCP servers of the forges only
 # through the gateway
 for target in litellm=http://litellm:4000/health/readiness hindsight=http://hindsight:8888/health \
         mcp-github=http://mcp-github:4000/healthz mcp-gitea=http://mcp-gitea-simulated:4000/healthz; do
-    if docker exec "${SANDBOX}" curl -fsS -m 5 -o /dev/null "${target#*=}" 2> /dev/null; then
-        _fail "sandbox_cannot_reach_${target%%=*}" "${target#*=} answered"
-    else
-        _pass "sandbox_cannot_reach_${target%%=*}"
-    fi
+    REASON=$(unreachable_from "${SANDBOX}" "${target#*=}")
+    case $? in
+        0) _pass "sandbox_cannot_reach_${target%%=*}" ;;
+        *) _fail "sandbox_cannot_reach_${target%%=*}" "${REASON}" ;;
+    esac
 done
 
 # a bank id that would change the MCP path stops the start with a message
@@ -269,7 +304,7 @@ STATUS=$(docker exec "${SANDBOX}" curl -s -m 5 -o /dev/null -w '%{http_code}' ht
 
 # the same image below the base path /opencode, through its front process
 wait_healthy opencode-base-path && _pass "base_path_web_interface_healthy" || _fail "base_path_web_interface_healthy" "port 4096 does not answer"
-BASE=$("${COMPOSE[@]}" ps -q opencode-base-path)
+BASE=$(stack_container opencode-base-path) || _fail "base_path_container" "see above"
 LOG=$("${COMPOSE[@]}" logs opencode-base-path)
 if grep -q "opencode: serving below /opencode/ on port 4096" <<< "${LOG}"; then
     _pass "serves_below_the_base_path"
@@ -301,23 +336,10 @@ done
 
 # the sandbox with the login link and the alert relay
 wait_healthy opencode-subscription && _pass "subscription_web_interface_healthy" || _fail "subscription_web_interface_healthy" "port 4096 does not answer"
-SUBSCRIPTION=$("${COMPOSE[@]}" ps -q opencode-subscription)
+SUBSCRIPTION=$(stack_container opencode-subscription) || _fail "subscription_container" "see above"
 AUTH="opencode:${OPENCODE_E2E_SERVER_PASSWORD}"
 
-# the server API of a sandbox, from inside it, with the server password
-api() {
-    docker exec "$1" curl -fsS -m "${4:-30}" -u "${AUTH}" -X "$2" -H "Content-Type: application/json" ${5:+-d "$5"} "http://localhost:4096$3"
-}
-
-# the id of the alert session, as the server lists it
-alert_session() {
-    api "$1" GET /session | jq -r '[.[] | select(.title == "Alerts" and (.parentID == null))] | sort_by(.time.updated) | last | .id // empty'
-}
-
-# whether a text part of a session carries a text
-session_says() {
-    api "$1" GET "/session/$2/message" | jq -e --arg text "$3" '[.[].parts[] | select(.type == "text") | .text | contains($text)] | any' > /dev/null
-}
+# api, alert_session and session_says: tests/e2e-common.sh
 
 # the front process reports the alert session once OpenCode answers its first
 # session request, the n-th time after the n-th start; OpenCode answered that
@@ -353,19 +375,20 @@ STATUS=$(send_alert -H "Authorization: Bearer not-the-alert-token")
 [[ "${STATUS}" == "401" ]] && _pass "alert_refused_with_a_wrong_token" || _fail "alert_refused_with_a_wrong_token" "status ${STATUS}"
 STATUS=$(send_alert -H "Authorization: Basic $(printf '%s' "${AUTH}" | base64 -w 0)")
 [[ "${STATUS}" == "401" ]] && _pass "alert_refused_with_the_server_password" || _fail "alert_refused_with_the_server_password" "status ${STATUS}"
-if session_says "${SUBSCRIPTION}" "${FIRST_SESSION}" "alertname = T2"; then
-    _fail "refused_alerts_reach_no_session" "a refused alert stands in the session"
-else
-    _pass "refused_alerts_reach_no_session"
-fi
+REASON=$(session_says "${SUBSCRIPTION}" "${FIRST_SESSION}" "alertname = T2")
+case $? in
+    0) _fail "refused_alerts_reach_no_session" "a refused alert stands in the session" ;;
+    1) _pass "refused_alerts_reach_no_session" ;;
+    *) _fail "refused_alerts_reach_no_session" "${REASON}" ;;
+esac
 STATUS=$(send_alert -H "Authorization: Bearer ${ALERT_TOKEN}")
 [[ "${STATUS}" == "200" ]] && _pass "alert_taken_with_token" || _fail "alert_taken_with_token" "status ${STATUS}"
 
 # the alert stands in the alert session with the login link, and the model
 # did not answer it
 MESSAGES=$(api "${SUBSCRIPTION}" GET "/session/${FIRST_SESSION}/message")
-if jq -e --arg login "${LOGIN_URL}" '[.[].parts[] | select(.type == "text") | .text]
-        | any(startswith("[FIRING:2]  (blue)") and contains("alertname = T2") and endswith("Sign in to the subscriptions again: " + $login))' <<< "${MESSAGES}" > /dev/null; then
+if jq -e --arg line "${LOGIN_LINE}" '[.[].parts[] | select(.type == "text") | .text]
+        | any(startswith("[FIRING:2]  (blue)") and contains("alertname = T2") and endswith($line))' <<< "${MESSAGES}" > /dev/null; then
     _pass "alert_stands_in_the_alert_session_with_the_login_link"
 else
     _fail "alert_stands_in_the_alert_session_with_the_login_link" "$(head -c 2000 <<< "${MESSAGES}")"
@@ -379,32 +402,45 @@ fi
 # the alert token stands nowhere in the sandbox: not in its environment, not
 # in a file it can read outside the session data that carries the alert text
 for container in "${SUBSCRIPTION}" "${BASE}"; do
-    if docker exec "${container}" env | grep -q "${ALERT_TOKEN}"; then
-        _fail "no_alert_token_in_sandbox" "the token stands in the environment of ${container:0:12}"
-    elif docker exec "${container}" grep -rqs "${ALERT_TOKEN}" /run /etc /home /tmp /workspace /usr/local/lib 2> /dev/null; then
-        _fail "no_alert_token_in_sandbox" "the token stands in a file of ${container:0:12}"
-    else
-        _pass "no_alert_token_in_sandbox"
-    fi
+    REASON=$(absent_in "${container}" "${ALERT_TOKEN}" - /run /etc /home /tmp /workspace /usr/local/lib)
+    case $? in
+        0) _pass "no_alert_token_in_sandbox" ;;
+        1) _fail "no_alert_token_in_sandbox" "in ${container:0:12} ${REASON}" ;;
+        *) _fail "no_alert_token_in_sandbox" "${container:0:12}: ${REASON}" ;;
+    esac
 done
 
-# after a restart the image finds its alert session again
-"${COMPOSE[@]}" restart opencode-subscription > /dev/null
-wait_healthy opencode-subscription || _fail "subscription_web_interface_healthy_after_restart" "port 4096 does not answer"
-alert_session_reported 2 || _fail "alert_session_reported_after_restart" "$(grep 'opencode:' <<< "${LOG}" | tail -n 5)"
-STATUS=$(send_alert -H "Authorization: Bearer ${ALERT_TOKEN}")
-SESSIONS=$(api "${SUBSCRIPTION}" GET /session | jq '[.[] | select(.title == "Alerts")] | length')
-if [[ "${STATUS}" == "200" && "$(alert_session "${SUBSCRIPTION}")" == "${FIRST_SESSION}" && "${SESSIONS}" == "1" ]]; then
-    _pass "alert_session_found_again_after_restart"
+# after a restart the image finds its alert session again; a restart that
+# fails leaves nothing to find again, so its checks fail with that reason
+if ! RESTART_LOG=$("${COMPOSE[@]}" restart opencode-subscription 2>&1); then
+    for check in subscription_web_interface_healthy_after_restart alert_session_reported_after_restart alert_session_found_again_after_restart; do
+        _fail "${check}" "the restart of opencode-subscription failed: ${RESTART_LOG}"
+    done
 else
-    _fail "alert_session_found_again_after_restart" "status ${STATUS}, ${SESSIONS} sessions «Alerts», first ${FIRST_SESSION}, now $(alert_session "${SUBSCRIPTION}")"
+    if wait_healthy opencode-subscription; then
+        _pass "subscription_web_interface_healthy_after_restart"
+    else
+        _fail "subscription_web_interface_healthy_after_restart" "port 4096 does not answer"
+    fi
+    if alert_session_reported 2; then
+        _pass "alert_session_reported_after_restart"
+    else
+        _fail "alert_session_reported_after_restart" "$(grep 'opencode:' <<< "${LOG}" | tail -n 5)"
+    fi
+    STATUS=$(send_alert -H "Authorization: Bearer ${ALERT_TOKEN}")
+    SESSIONS=$(api "${SUBSCRIPTION}" GET /session | jq '[.[] | select(.title == "Alerts")] | length')
+    if [[ "${STATUS}" == "200" && "$(alert_session "${SUBSCRIPTION}")" == "${FIRST_SESSION}" && "${SESSIONS}" == "1" ]]; then
+        _pass "alert_session_found_again_after_restart"
+    else
+        _fail "alert_session_found_again_after_restart" "status ${STATUS}, ${SESSIONS} sessions «Alerts», first ${FIRST_SESSION}, now $(alert_session "${SUBSCRIPTION}")"
+    fi
 fi
 
 # an alert session that carries a text; the senders deliver on their own
 # schedule, so the check repeats for at most 60s, a bound for a loaded machine
 alert_arrives() {
     for _ in $(seq 1 60); do
-        session_says "${SUBSCRIPTION}" "$(alert_session "${SUBSCRIPTION}")" "$1" && return 0
+        session_says "${SUBSCRIPTION}" "$(alert_session "${SUBSCRIPTION}")" "$1" > /dev/null && return 0
         sleep 1
     done
     return 1
@@ -422,7 +458,7 @@ AM_STATUS=$(sender -X POST -H "Content-Type: application/json" \
     -d "[{\"labels\":{\"alertname\":\"${AM_ALERT}\",\"model_group\":\"mysubs/test-model\"},\"annotations\":{\"summary\":\"mysubs/test-model fails its requests\"}}]" \
     http://alertmanager:9093/api/v2/alerts | tail -n 1)
 if [[ "${AM_STATUS}" == "200" ]] && alert_arrives "- firing: ${AM_ALERT}: mysubs/test-model fails its requests" \
-        && session_says "${SUBSCRIPTION}" "$(alert_session "${SUBSCRIPTION}")" "Sign in to the subscriptions again: ${LOGIN_URL}"; then
+        && session_says "${SUBSCRIPTION}" "$(alert_session "${SUBSCRIPTION}")" "${LOGIN_LINE}"; then
     _pass "alertmanager_alert_reaches_the_alert_session"
 else
     _fail "alertmanager_alert_reaches_the_alert_session" "status ${AM_STATUS}; $("${COMPOSE[@]}" logs --tail 20 alertmanager 2>&1)"
@@ -479,7 +515,7 @@ prompt_session() {
 }
 link_posted() {
     for _ in $(seq 1 30); do
-        session_says "${SUBSCRIPTION}" "$1" "Sign in to the subscriptions again: ${LOGIN_URL}" && return 0
+        session_says "${SUBSCRIPTION}" "$1" "${LOGIN_LINE}" > /dev/null && return 0
         sleep 1
     done
     return 1
@@ -506,11 +542,14 @@ for model in broken-model test-model; do
     SESSION="${OTHER[${model}]}"
     if [[ -z "${SESSION}" ]]; then
         _fail "no_login_link_for_${model}" "the session did not answer"
-    elif session_says "${SUBSCRIPTION}" "${SESSION}" "Sign in to the subscriptions again"; then
-        _fail "no_login_link_for_${model}" "the login link was posted"
-    else
-        _pass "no_login_link_for_${model}"
+        continue
     fi
+    REASON=$(session_says "${SUBSCRIPTION}" "${SESSION}" "${LOGIN_LINE}")
+    case $? in
+        0) _fail "no_login_link_for_${model}" "the login link was posted" ;;
+        1) _pass "no_login_link_for_${model}" ;;
+        *) _fail "no_login_link_for_${model}" "${REASON}" ;;
+    esac
 done
 # the failure of broken-model was a failure, so its missing link says something
 if api "${SUBSCRIPTION}" GET "/session/${OTHER[broken-model]}/message" | jq -e '[.[] | select(.info.role == "assistant" and .info.error != null)] | length == 1' > /dev/null; then
@@ -523,7 +562,7 @@ fi
 # 4097 and nothing else of the sandbox, the network of the agents reaches the
 # web interface and its API on port 4096
 wait_healthy opencode-isolated && _pass "isolated_web_interface_healthy" || _fail "isolated_web_interface_healthy" "port 4096 does not answer on the loopback address"
-ISOLATED=$("${COMPOSE[@]}" ps -q opencode-isolated)
+ISOLATED=$(stack_container opencode-isolated) || _fail "isolated_container" "see above"
 # OpenCode answers its first session request late, as above; at most 300s
 for _ in $(seq 1 300); do
     LOG=$("${COMPOSE[@]}" logs opencode-isolated)
@@ -593,16 +632,16 @@ fi
 
 # a listen host that resolves to another address of its network, as the name
 # of a Swarm service with endpoint_mode vip resolves to the virtual address:
-# opencode-vip binds its own address 10.250.77.20 in that network and gets
+# opencode-vip binds its own address <prefix>.20 in that network and gets
 # healthy, answers there from the network of the delegation, and answers
 # nothing on the network of the alerts
-if wait_healthy opencode-vip && grep -q "opencode: serving at the root on port 4096 on 10.250.77.20, 127.0.0.1" \
+if wait_healthy opencode-vip && grep -q -F "opencode: serving at the root on port 4096 on ${VIP_ADDRESS}, 127.0.0.1" \
         <<< "$("${COMPOSE[@]}" logs opencode-vip 2>&1)"; then
     _pass "listen_host_on_a_foreign_address_binds_its_own"
 else
     _fail "listen_host_on_a_foreign_address_binds_its_own" "$("${COMPOSE[@]}" logs --tail 20 opencode-vip 2>&1)"
 fi
-VIP=$("${COMPOSE[@]}" exec -T delegating-agent curl -fsS -m 30 http://10.250.77.20:4096/global/health 2>&1)
+VIP=$("${COMPOSE[@]}" exec -T delegating-agent curl -fsS -m 30 "http://${VIP_ADDRESS}:4096/global/health" 2>&1)
 if grep -q '"healthy":true' <<< "${VIP}"; then
     _pass "listen_host_on_a_foreign_address_reachable_from_the_delegation"
 else
@@ -621,7 +660,10 @@ fi
 # gets healthy and answers on the network agents
 # a stack of an earlier run with --keep holds both already, so the case starts
 # from neither
-"${COMPOSE[@]}" rm -sf late-peer opencode-late > /dev/null 2>&1
+# where they cannot be removed, the case cannot start from neither and fails
+if ! LATE_RESET=$("${COMPOSE[@]}" rm -sf late-peer opencode-late 2>&1); then
+    _fail "listen_host_resolving_after_the_start_gets_healthy" "late-peer and opencode-late of an earlier run could not be removed: ${LATE_RESET}"
+else
 "${COMPOSE[@]}" up -d opencode-late || _fail "listen_host_resolving_after_the_start_gets_healthy" "opencode-late did not start"
 # OpenCode itself answers first, then the front process asks for the name; at
 # most 300s for a loaded machine, the bound of the first answer above
@@ -643,6 +685,7 @@ if grep -q "waiting for OPENCODE_LISTEN_HOST late-peer for at most 300 seconds (
     fi
 else
     _fail "listen_host_resolving_after_the_start_gets_healthy" "opencode-late reported no wait for late-peer: $("${COMPOSE[@]}" logs --tail 20 opencode-late 2>&1)"
+fi
 fi
 # a listen host that never resolves stops the start after
 # OPENCODE_LISTEN_TIMEOUT with a message that names both settings
@@ -666,11 +709,35 @@ else
 fi
 
 # Chromium below /opencode through Traefik, and at the root; the login link in
-# Chromium and Firefox: one container, one call of pytest, each browser
-# opened once (tests/e2e/browser/conftest.py)
+# Chromium and Firefox; the alert session with its login link in Chromium:
+# one container, one call of pytest, each browser opened once
+# (tests/e2e/browser/conftest.py)
+rm -f "${SCREENSHOT_DIR}/opencode-login-link.png" "${SCREENSHOT_DIR}/opencode-login-link.json"
 if "${COMPOSE[@]}" exec -T -e ENGINES=chromium,firefox browser /opt/venv/bin/pytest -v --tb=short -W error -p no:cacheprovider \
-        test_base_path.py test_root.py test_login_link.py; then
+        test_base_path.py test_root.py test_login_link.py test_alert_session.py; then
     _pass "browser_suite"
+    # the picture of the alert session, with the container of opencode-subscription
+    # the browser talked to, its image, the test and the inputs it shows
+    mkdir -p "${SCREENSHOT_DIR}"
+    if BROWSER=$(stack_container browser) \
+        && docker cp "${BROWSER}:/tmp/screenshots/opencode-login-link.png" "${SCREENSHOT_DIR}/opencode-login-link.png" > /dev/null; then
+        OBSERVED=()
+        if ! APP=$(docker ps -a --no-trunc --quiet --filter "label=${E2E_LABEL}=${E2E_OWNER}" \
+                --filter "label=com.docker.compose.project=${COMPOSE_PROJECT_NAME}" --filter "label=com.docker.compose.service=opencode-subscription"); then
+            OBSERVED+=("the container of opencode-subscription could not be listed")
+        elif [[ ! "${APP}" =~ ^[0-9a-f]{64}$ ]]; then
+            OBSERVED+=("the listing of the container of opencode-subscription printed «${APP}», not one container id")
+        fi
+        if REASON=$(cd "${STACK_ROOT}" && python3 tests/screenshot-provenance.py record "${SCREENSHOT_DIR}/opencode-login-link.png" \
+                "${SCREENSHOT_DIR}/opencode-login-link.inputs.json" "${E2E_IMAGE_SANDBOX}" "${APP:-none}" tests/e2e/browser/test_alert_session.py \
+                --viewport 1280x800 --browser chromium "${OBSERVED[@]}"); then
+            _pass "alert_session_picture_copied"
+        else
+            _fail "alert_session_picture_copied" "${REASON}"
+        fi
+    else
+        _fail "alert_session_picture_copied" "the picture of the alert session could not be copied out of the browser container"
+    fi
 else
     _fail "browser_suite" "see the pytest output above"
 fi

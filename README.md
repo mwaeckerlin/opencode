@@ -1,19 +1,98 @@
-# OpenCode Docker Images
+# OpenCode Docker images
 
-[mwaeckerlin/opencode] runs [OpenCode], the open source coding agent, as a server with its web interface, split into two images so that the agent never holds a key:
+Run one OpenCode server for browser users and other agents. The supplied stack connects it to LiteLLM models, Hindsight memory and forge MCP servers through a gateway that holds their access credentials outside the agent container.
 
-- **`mwaeckerlin/opencode:sandbox`** — OpenCode with its web interface and the full toolset of [mwaeckerlin/sandbox-base]. OpenCode runs its tools (bash, edit, write) in the same process that talks to the model, so this container holds no secret at all.
-- **`mwaeckerlin/opencode:gateway`** — the only container with keys. It forwards the model calls of the sandbox to LiteLLM, its memory calls to [Hindsight] and its calls to the MCP servers of GitHub, Gitea and GitLab, and replaces the Authorization header with the real key, read from a Docker secret.
+- `mwaeckerlin/opencode:sandbox` runs [OpenCode] with its web interface and the tools from [mwaeckerlin/sandbox-base]. Its workspace persists in a Docker volume.
+- `mwaeckerlin/opencode:gateway` forwards model, memory and forge requests and adds the corresponding credentials from Docker secrets. The sample sandbox network connects only these two services.
 
-The sandbox reaches nothing but its gateway. OpenCode sends a placeholder where it expects a key; the end-to-end test measures that the real keys never reach the sandbox.
-
-All features are listed in [FEATURES.md](FEATURES.md), all tests in [TESTS.md](TESTS.md), fixed defects in [BUGS.md](BUGS.md).
+The agent can use the upstream permissions granted to the gateway. The optional password for OpenCode's own server belongs to the sandbox and can be read by the agent. [FEATURES.md](FEATURES.md) lists the capabilities; [TESTS.md](TESTS.md) records their checks.
 
 ## Usage
 
-[docker-compose.yml](docker-compose.yml) shows the split: the sandbox on an internal network with the gateway only, the gateway also on the network of LiteLLM and Hindsight. Browse to port 4096 of the sandbox; behind a reverse proxy, put an authentication in front of it, such as the [OIDC sign-in](#oidc-sign-in), since whoever reaches the web interface controls the agent.
+Open the web address supplied by the administrator, or port 4096 of the sandbox in the sample stack. The web interface and delegating agents use the same OpenCode server and workspace. The administrator selects the available LiteLLM models and, with the default bank names, connects shared and agent-specific Hindsight memory banks. An empty bank name disables that connection.
 
-### Below a Base Path
+### Delegation API
+
+The central server accepts tasks from Hermes, OpenClaw and other agents on a network that reaches port 4096. To receive the answer in the calling conversation, create a session and post a message through the [server API](https://github.com/anomalyco/opencode/blob/v1.19.4/packages/web/src/content/docs/server.mdx). The message response includes the answer's text parts. This example reads the optional server password from the process environment:
+
+```bash
+python3 - <<'PY'
+import base64
+import json
+import os
+import urllib.request
+
+server = "http://opencode-sandbox:4096"
+headers = {"Content-Type": "application/json"}
+password = os.environ.get("OPENCODE_SERVER_PASSWORD")
+if password:
+    credentials = base64.b64encode(("opencode:" + password).encode()).decode()
+    headers["Authorization"] = "Basic " + credentials
+
+def post(path, body):
+    request = urllib.request.Request(server + path, json.dumps(body).encode(), headers)
+    with urllib.request.urlopen(request) as response:
+        return json.load(response)
+
+session = post("/session", {})
+answer = post("/session/" + session["id"] + "/message", {
+    "model": {"providerID": "litellm", "modelID": "<model>"},
+    "parts": [{"type": "text", "text": "<task>"}],
+})
+print("\n".join(part["text"] for part in answer["parts"] if part["type"] == "text"))
+PY
+```
+
+`opencode run --attach http://opencode-sandbox:4096 --model litellm/<model> "<task>"` also delegates a task to this server. Use the HTTP API when the caller needs the response text directly. In the referenced OpenCode 1.19.4 [`run.ts`](https://github.com/anomalyco/opencode/blob/v1.19.4/packages/opencode/src/cli/cmd/run.ts), `finish()` returns without awaiting the event loop in attach mode. The attachment check recognizes the CLI's reported model header; the separate HTTP check verifies the returned answer.
+
+With a server password, the API uses HTTP Basic authentication with username `opencode`. `opencode run` reads `OPENCODE_SERVER_PASSWORD`; its `--password` option also exists, but supplying credentials through the environment keeps them out of the command arguments.
+
+### Subscription login
+
+When the administrator sets `LITELLM_SUBSCRIPTION_LOGIN_URL`, the web interface shows a **Subscription login** link in a bar above the OpenCode interface. It opens the LiteLLM subscription page in another window.
+
+A failed subscription model also adds its error and the login link to the session, without asking the model for another response:
+
+```text
+The subscription model mysubs/gpt-5 failed: litellm.AuthenticationError: …
+
+Sign in again: https://litellm.example.com/mysubs
+```
+
+The plugin identifies subscription models by provider `litellm` and the prefix in `LITELLM_SUBSCRIPTION_MODEL_PREFIX`, which defaults to `mysubs/`. It posts this link for every failure of a matching model. The link is also shown when signing in cannot fix the reported cause. Responses stopped by the user and failures of other models add no link.
+
+### Chat alerts
+
+With the alert relay enabled, Grafana and Alertmanager messages appear in the session named by `OPENCODE_ALERT_SESSION_TITLE`, which defaults to **Alerts**. OpenCode does not generate a model response to an incoming alert. The relay reuses that session after a restart and creates it again if it was deleted. Alerts include the subscription login link when one is configured.
+
+## Administration
+
+### Installation
+
+[docker-compose.yml](docker-compose.yml) defines the sandbox, gateway, persistent workspace and gateway secrets. The sandbox uses the internal `sandbox` network; the gateway also joins `services`. Connect LiteLLM, Hindsight and any configured forge MCP servers to the gateway's upstream network, and set their addresses in the gateway. The sample expects LiteLLM at `http://litellm:4000` and Hindsight at `http://hindsight:8888`.
+
+Provide the sample's `OPENCODE_LITELLM_KEY` and `OPENCODE_HINDSIGHT_KEY` through the process environment used by Compose. It mounts them as secrets in the gateway. Use a LiteLLM virtual key scoped to this agent's models and budget. Keep the master key outside this stack. A deployment that omits credentials must also adjust the sample's secret declarations and configure its upstream services to accept unauthenticated gateway requests.
+
+```bash
+docker compose up -d --build
+```
+
+Persist the `workspace` volume. A user who can reach the OpenCode API can control the agent and its tools. Configure the [server password](#sandbox) or [OIDC sign-in](#oidc-sign-in), and limit access to the required networks. [Ports](#ports) explains the sample's host bindings.
+
+### Operation
+
+Inspect the sample stack's state and logs with:
+
+```bash
+docker compose ps
+docker compose logs opencode-sandbox opencode-gateway
+```
+
+The [sandbox health check](Dockerfile.sandbox) tests whether its configured TCP port accepts a connection. The [gateway health check](Dockerfile.gateway) requests its local `/health` endpoint, which answers without contacting upstream services. A healthy container therefore confirms its local listener; it does not prove that a model request, memory call or forge operation succeeds. Check those operations through OpenCode with the deployment's configured services.
+
+Keep the `workspace` volume when replacing containers. `docker compose down` stops the sample stack; `docker compose up -d --build` rebuilds and starts it with the existing volume.
+
+### Below a base path
 
 With `OPENCODE_BASE_PATH`, the sandbox itself serves the web interface below that path: the page, its files, every API call, the event stream, the websockets of the terminal and its redirects. The reverse proxy forwards the path unchanged, with no StripPrefix and no rewriting of pages or bundles. The bare path `/opencode` redirects to `/opencode/`. Agents of the stack keep addressing the server at its root, `http://opencode-sandbox:4096`.
 
@@ -42,21 +121,6 @@ services:
 
 A stack that strips the path at the proxy drops the StripPrefix middleware when it sets `OPENCODE_BASE_PATH`; a `command` of the stack replaces the start of the image, and OpenCode then serves at the root only.
 
-### Development Agent for Other Agents
-
-The sandbox runs one central OpenCode server; the web interface and the agents that delegate development to it share this instance. Hermes, OpenClaw or any other agent reaches port 4096 over a network of its own. An agent that needs the answer in its conversation sends the task through the server API: it opens a session and posts the task as a message, and the response carries the parts of the answer, the text among them:
-
-```bash
-SESSION=$(curl -fsS -u "opencode:${OPENCODE_SERVER_PASSWORD}" -X POST -H "Content-Type: application/json" -d '{}' http://opencode-sandbox:4096/session | jq -r .id)
-curl -fsS -u "opencode:${OPENCODE_SERVER_PASSWORD}" -X POST -H "Content-Type: application/json" \
-    -d '{"model":{"providerID":"litellm","modelID":"<model>"},"parts":[{"type":"text","text":"<task>"}]}' \
-    "http://opencode-sandbox:4096/session/${SESSION}/message" | jq -r '.parts[] | select(.type == "text") | .text'
-```
-
-`opencode run --attach http://opencode-sandbox:4096 --model litellm/<model> "<task>"` hands the task to the server as well, and the work shows in the web interface. It ends as soon as the server has taken the task and prints the answer only when it arrives before that: in attach mode, OpenCode's `run` does not wait for the stream of the answer (`packages/opencode/src/cli/cmd/run.ts`, `finish()`). The end-to-end test measured it with a mock model that answers at once: the run printed the header of the answer and no text.
-
-With a server password, the delegating agent passes it as basic authentication with the user name `opencode`, and `opencode run` takes it as `OPENCODE_SERVER_PASSWORD` or `--password`.
-
 ### GitHub, Gitea and GitLab
 
 OpenCode uses the tools of GitHub, Gitea and GitLab through their MCP servers, such as [mwaeckerlin/mcp-github] and [mwaeckerlin/mcp-gitea], which hold the token of the forge. The gateway forwards `/mcp/github`, `/mcp/gitea` and `/mcp/gitlab` to the server named in `MCP_GITHUB_URL`, `MCP_GITEA_URL` and `MCP_GITLAB_URL`, each only where it is set, and the sandbox names the same servers in `OPENCODE_GATEWAY_MCP_SERVERS`, so OpenCode connects them as the MCP servers `github`, `gitea` and `gitlab`:
@@ -74,26 +138,11 @@ services:
       MCP_GITEA_URL: http://mcp-gitea:4000
 ```
 
-The token of the forge stays in its MCP server, and the sandbox holds no token. Where an MCP server demands a token of its own, such as `MCP_AUTH_TOKEN` of [mwaeckerlin/mcp-github], the gateway adds it from the file in `MCP_GITHUB_AUTH_TOKEN_FILE`, `MCP_GITEA_AUTH_TOKEN_FILE` or `MCP_GITLAB_AUTH_TOKEN_FILE`. A forge whose address is not set answers 404 at the gateway, and its path never reaches Hindsight.
+Forge access tokens stay in their MCP servers. If an MCP server also requires a token for incoming requests, such as `MCP_AUTH_TOKEN` in [mwaeckerlin/mcp-github], the gateway reads it from `MCP_GITHUB_AUTH_TOKEN_FILE`, `MCP_GITEA_AUTH_TOKEN_FILE` or `MCP_GITLAB_AUTH_TOKEN_FILE`. The sandbox holds neither token. An unconfigured forge returns 404 at the gateway and never reaches Hindsight.
 
-### Subscription Login
+### Alert relay
 
-Models that LiteLLM runs on a subscription, such as a ChatGPT plan, stop answering when their login expires. With `LITELLM_SUBSCRIPTION_LOGIN_URL`, the address of the login page of these subscriptions in LiteLLM, the user finds the way back in two places:
-
-- **In the web interface:** the link «Subscription login» stands at the right end of a narrow bar above the interface, at the root and below a base path, and opens the login page in a window of its own.
-- **In the chat:** when an answer of a subscription model fails, the session gets a message with the error of LiteLLM and the link, and the model does not answer it:
-
-```text
-The subscription model mysubs/gpt-5 failed: litellm.AuthenticationError: …
-
-Sign in to the subscriptions again: https://litellm.example.com/mysubs
-```
-
-A subscription model is a model of the provider `litellm` whose name starts with `LITELLM_SUBSCRIPTION_MODEL_PREFIX`, `mysubs/` by default. Every failure of such a model posts the link, whatever LiteLLM names as the cause; an answer the user stops gets none, and neither does a failing model outside the subscriptions.
-
-### Alerts in the Chat
-
-With `OPENCODE_ALERT_TOKEN_SHA256`, the sandbox keeps one session for alerts, «Alerts» by default, and takes a webhook of Grafana or Alertmanager into it as a message the model does not answer. The session is found again by its title on every start and created where none exists, also after it was deleted in the web interface. Where `LITELLM_SUBSCRIPTION_LOGIN_URL` is set, every alert ends with the login link.
+The relay accepts webhooks with its own bearer token. It stores only the token's SHA-256 digest in the sandbox.
 
 | | |
 | --- | --- |
@@ -103,16 +152,29 @@ With `OPENCODE_ALERT_TOKEN_SHA256`, the sandbox keeps one session for alerts, «
 | Payload | the default JSON of a Grafana webhook (its `title` and `message` become the message), the JSON of an Alertmanager webhook (one line per alert: status, `alertname`, `summary` or `description`, `generatorURL`), any other JSON as it stands, or plain text; at most `OPENCODE_ALERT_MAX_BYTES` |
 | Answer | `200` with `{"session": "<id>", "message": "<id>"}`; `401` without the right token, `400` for an empty body, `405` for another method, `413` for a larger body, `502` with the cause where OpenCode does not take it |
 
-Create the token once, as one word without a line break, and its digest; the token goes to the sender, the digest into `OPENCODE_ALERT_TOKEN_SHA256` of the sandbox:
+Generate a token without a trailing line break and calculate its digest. Give the token to the sender and set `OPENCODE_ALERT_TOKEN_SHA256` in the sandbox to the digest:
 
 ```bash
 openssl rand -hex 32 | tr -d '\n' > opencode-alert-token
 sha256sum < opencode-alert-token
 ```
 
-#### Alert Port
+In Grafana, configure a Webhook contact point with the URL and method `POST`. Set Authentication Header Scheme to `Bearer` and Authentication Header Credentials to the token. In Alertmanager, configure the receiver's token file:
 
-On the port of the web interface, whoever reaches `/alert` also reaches the API of OpenCode, which a stack whose agents share OpenCode without a server password leaves open. `OPENCODE_ALERT_PORT` gives the alerts a port of their own that answers `/alert` and every other path with 404. A port of its own does not separate the networks: a container listens with its ports on every network it stands in, so a sender on the network of the alerts still reaches port 4096. `OPENCODE_LISTEN_HOST` therefore keeps the web interface on the address of the network of the agents, named by an alias that only this network carries, and the sender reaches nothing but the alert port. `OPENCODE_ALERT_HOST` does the same for the alert port, on the address of the network of the alerts, so the agents reach no alert port:
+```yaml
+receivers:
+  - name: opencode
+    webhook_configs:
+      - url: http://opencode-sandbox:4096/alert
+        http_config:
+          authorization:
+            type: Bearer
+            credentials_file: /etc/alertmanager/opencode-alert-token
+```
+
+#### Alert port
+
+On the web port, an alert sender can also reach the OpenCode API. Without a server password, that API gives the sender control of the agent. `OPENCODE_ALERT_PORT` provides a separate port for `/alert` and returns 404 for every other path. To restrict access by network, set `OPENCODE_LISTEN_HOST` to an alias on the agents' network and `OPENCODE_ALERT_HOST` to an alias on the alerts' network. The web interface then listens on the agents' network and loopback, while the alert port listens only on the alerts' network:
 
 ```yaml
 services:
@@ -137,22 +199,7 @@ networks:
   alerts:
 ```
 
-Alertmanager then sends to `http://opencode-sandbox:4097/alert`. The agents keep `http://opencode-sandbox:4096`, the health check of the image keeps the loopback address.
-
-In Grafana, the contact point of the type «Webhook» gets the URL, the method `POST`, the «Authentication Header Scheme» `Bearer` and the token as «Authentication Header Credentials». In Alertmanager, the receiver names the token file:
-
-```yaml
-receivers:
-  - name: opencode
-    webhook_configs:
-      - url: http://opencode-sandbox:4096/alert
-        http_config:
-          authorization:
-            type: Bearer
-            credentials_file: /etc/alertmanager/opencode-alert-token
-```
-
-## Administration
+In this example, Alertmanager sends to `http://opencode-sandbox:4097/alert`. Agents use `http://opencode-sandbox:4096`, and the image's health check uses loopback.
 
 ### Sandbox
 
@@ -160,13 +207,14 @@ receivers:
 | --- | --- | --- |
 | `OPENCODE_GATEWAY_URL` | `http://opencode-gateway:8080` | Address of the gateway |
 | `OPENCODE_MODELS` | *(empty)* | Comma separated model names of LiteLLM; the first one is the default model |
-| `OPENCODE_SMALL_MODEL` | *(empty)* | Model name of LiteLLM for small tasks such as session titles; empty: OpenCode chooses |
-| `HINDSIGHT_SHARED_BANK` | `shared` | Memory bank shared by all agents, MCP server `hindsight-shared` |
-| `HINDSIGHT_OWN_BANK` | `opencode` | Memory bank of OpenCode alone, MCP server `hindsight-own`; `github`, `gitea` and `gitlab` stop the start |
+| `OPENCODE_SMALL_MODEL` | *(empty)* | LiteLLM model for small tasks such as session titles; it is also added to the available models. Empty lets OpenCode choose |
+| `HINDSIGHT_SHARED_BANK` | `shared` | Shared memory bank, connected as `hindsight-shared`. Empty disables this connection |
+| `HINDSIGHT_OWN_BANK` | `opencode` | This agent's memory bank, connected as `hindsight-own`. Empty disables this connection; the reserved bank IDs `github`, `gitea` and `gitlab` prevent startup |
 | `OPENCODE_GATEWAY_MCP_SERVERS` | *(empty)* | Comma separated MCP servers of the forges that the gateway forwards, any of `github`, `gitea` and `gitlab`; empty: none. Another name stops the start |
 | `OPENCODE_PORT` | `4096` | Port of the web interface; not `14096`, where OpenCode itself listens behind `OPENCODE_BASE_PATH` |
 | `OPENCODE_BASE_PATH` | *(empty)* | Path below which the web interface is served, such as `/opencode`; empty or `/` serves at the root. A value without a leading slash, with a space, or with a `.` or `..` segment stops the start with a message that names the variable |
-| `OPENCODE_SERVER_PASSWORD_FILE` | *(empty)* | File with the password of the server, a Docker secret; optional: with it, the web interface and every attaching agent need the password (user `opencode`), without it the server is open to whoever reaches port 4096 |
+| `OPENCODE_SERVER_PASSWORD_FILE` | *(empty)* | Docker secret containing the optional server password. Browser users and attaching agents authenticate as `opencode`. A missing, unreadable or empty file prevents startup. Set this or `OPENCODE_SERVER_PASSWORD`, never both |
+| `OPENCODE_SERVER_PASSWORD` | *(empty)* | Optional server password supplied directly through the process environment. The agent can read it, including when it was loaded from a file. Without either password setting, the server is open to whoever reaches port 4096 |
 | `LITELLM_SUBSCRIPTION_LOGIN_URL` | *(empty)* | Address of the login page of the LiteLLM subscriptions, http or https, such as `https://litellm.example.com/mysubs`; with it, the web interface shows the link «Subscription login», and a failed subscription model posts it into its session. Any other value stops the start with a message that names the variable |
 | `LITELLM_SUBSCRIPTION_MODEL_PREFIX` | `mysubs/` | Start of the names of the LiteLLM models that run on a subscription |
 | `OPENCODE_ALERT_TOKEN_SHA256` | *(empty)* | SHA-256 digest of the alert token, 64 hexadecimal digits; with it, `/alert` takes alerts into the alert session. Any other value stops the start |
@@ -177,7 +225,7 @@ receivers:
 | `OPENCODE_LISTEN_TIMEOUT` | `120` | Seconds the start waits for the name of `OPENCODE_LISTEN_HOST` or `OPENCODE_ALERT_HOST` to resolve, for a service behind the name that starts later, as in a Swarm; after that the start stops with a message that names the setting of the name and this one, and a restart of the container tries again. 1 to 99999 |
 | `OPENCODE_ALERT_HOST` | *(empty)* | Host name or address of the container, such as the alias of the network of Grafana and Alertmanager; the alert port answers on the address of the container in each network the name resolves into, and on no other; empty: every address. Needs `OPENCODE_ALERT_PORT`; a name without an address, or one in no network of the container, stops the start |
 
-OpenCode and the configuration from these variables come with [mwaeckerlin/sandbox-base]: its command `opencode` writes them into `OPENCODE_CONFIG_CONTENT` on every start, and `/entrypoint.sh --print-config` prints it. A new release of OpenCode arrives with the next build of `mwaeckerlin/sandbox-base`. Automatic updates, the model list download and the language server downloads are switched off, because the sandbox has no route to the internet.
+OpenCode and the configuration wrapper come from [mwaeckerlin/sandbox-base]. With a gateway URL set, its `opencode` command builds `OPENCODE_CONFIG_CONTENT` from these variables unless that JSON configuration is already supplied. A preconfigured `OPENCODE_CONFIG_CONTENT` bypasses this generation and uses the supplied configuration. `/entrypoint.sh --print-config` prints the resulting JSON. OpenCode updates arrive through a new build of the base image. Automatic updates, model-list downloads and language-server downloads are disabled because the sandbox has no internet route.
 
 - `/workspace` — the working directory of the agent; persist it.
 
@@ -201,9 +249,9 @@ OpenCode and the configuration from these variables come with [mwaeckerlin/sandb
 
 An upstream address may carry a user name and password, such as `https://user:password@litellm:4000`; the gateway sends them to that upstream alone, as basic authentication where the route has no key file, and its log and its answers name the address without them.
 
-Every key is optional. Without a key file, the gateway forwards the calls of that route without any Authorization header; the placeholder of OpenCode never leaves the gateway, and no key of one route reaches another.
+Key files are optional. The gateway removes OpenCode's placeholder Authorization header and adds a bearer token only when that route has a key file. Credentials in an upstream URL can still supply Basic authentication. Each route uses only its own configured credentials.
 
-The gateway forwards `/v1/…`, `/mcp/github…`, `/mcp/gitea…`, `/mcp/gitlab…` and `/mcp/…` only and answers every other path with 404, a path with a `.` or `..` segment included, so a request cannot leave the route it came in on. A stream the sandbox closes, such as the open event stream of an MCP server, is closed at the upstream as well.
+The gateway forwards `/v1/…`, configured forge routes under `/mcp/github`, `/mcp/gitea` and `/mcp/gitlab`, and memory requests under `/mcp/…`. It answers `/health` locally. Other paths and paths containing a `.` or `..` segment return 404. When the sandbox closes a stream, including an MCP event stream, the gateway closes the upstream stream too.
 
 ### Ports
 
@@ -211,7 +259,7 @@ The sandbox serves the web interface on port `4096`. [docker-compose.yml](docker
 
 ### OIDC Sign-In
 
-OpenCode signs in its users with the server password alone, as basic authentication with the user `opencode`; its documentation names no OpenID Connect. The users therefore sign in at the identity provider, such as Authentik, through [mwaeckerlin/reverse-proxy] in front of the sandbox: its `OIDC_AUTH` sends every request without a session through an oauth2-proxy to the identity provider, with the authorization code flow and PKCE. The README of [mwaeckerlin/reverse-proxy] describes the oauth2-proxy and the provider in Authentik. Without `OPENCODE_SERVER_PASSWORD_FILE`, OpenCode asks for no password of its own, so the sign-in at the identity provider is the only login of the browser. The sandbox needs no setting for this and reads no user header of the reverse proxy.
+OpenCode's documented server authentication uses HTTP Basic with username `opencode`; it has no documented OIDC configuration. To use an identity provider such as Authentik, put [mwaeckerlin/reverse-proxy] in front of the sandbox. Its `OIDC_AUTH` setting sends requests without a session through oauth2-proxy to the identity provider, using the authorization code flow with PKCE. The reverse-proxy README explains the oauth2-proxy and Authentik configuration. Leave both `OPENCODE_SERVER_PASSWORD_FILE` and `OPENCODE_SERVER_PASSWORD` unset to use identity-provider sign-in as the browser's only login. The sandbox requires no OIDC setting and reads no proxy user header.
 
 Grafana and Alertmanager cannot sign in, so `<host>/alert off` keeps the alert relay outside the sign-in, and the relay checks its alert token as before:
 
@@ -275,55 +323,89 @@ OIDC_AUTH: |-
 
 **Warning:** without the server password, whoever reaches port 4096 controls the agent, its tools and every call the keys of the gateway allow. Port 4096 must be reachable only through the reverse proxy. Publish no port of the sandbox, keep the web interface on the network of the reverse proxy with `OPENCODE_LISTEN_HOST`, as above, and put only the reverse proxy and the agents meant to control OpenCode on that network.
 
-## Security
+### Security
 
-- **No key in the sandbox:** the sandbox has neither a key in its environment, nor in its configuration, nor in a file; the end-to-end test searches all three, for the token of the MCP server of GitHub as well.
-- **Tokens of the forges outside the sandbox:** the token of GitHub, Gitea or GitLab lies in its MCP server, the token of that MCP server in the gateway. Whoever controls the agent can use every tool the token of the forge allows; give it a token limited to the repositories and rights of this agent.
-- **One way out:** the sandbox network is internal and holds the gateway alone; the test checks that LiteLLM and Hindsight are unreachable from the sandbox.
-- **Optional keys and password:** without a key, LiteLLM or Hindsight must accept the gateway without one, and without the server password every client that reaches port 4096 controls the agent. Leave them out only where the network itself decides who reaches each service, such as encrypted Swarm overlay networks that only the services of this stack join; everywhere else set them. The server password lies in the sandbox, so the agent can read it; it opens only the agent's own server.
-- **Scoped keys:** the gateway can only pass on the keys it holds. Give it a LiteLLM virtual key limited to the models and the budget of this agent, never the master key.
-- **Alert token outside the sandbox:** the sender holds the alert token, the sandbox its SHA-256 digest, so neither the agent nor a copy of the container yields a token that `/alert` accepts. The token allows one thing, a message into the alert session that the model does not answer. The server password would allow the sender everything the web interface allows, the tools of the agent included, which is why `/alert` refuses it.
-- **Limitation:** whoever controls the agent can make any model and memory call the keys allow, through the gateway. The split keeps the keys secret; it does not limit what they may do.
-- **Limitation:** the text of an alert stands in the alert session; a prompt the user writes in that session later reaches the model together with it.
+The supplied stack keeps upstream credentials in the gateway or the forge MCP server. Its generated OpenCode configuration sends a placeholder. An explicitly supplied `OPENCODE_CONFIG_CONTENT` replaces that configuration; keep upstream credentials out of it to preserve the separation. The optional OpenCode server password remains readable by the agent and grants access to its own server.
+
+The gateway limits credential visibility, while the agent can still make every model, memory and forge call those credentials permit. Scope LiteLLM keys to the required models and budget, and forge tokens to the repositories and actions this agent needs. Forge tokens belong in the MCP servers; tokens protecting access to those MCP servers belong in the gateway.
+
+When upstream keys or the server password are omitted, the deployment must restrict who reaches each service through its networks. An encrypted Swarm overlay containing only the intended services is one such deployment arrangement. Configure upstream services to accept the gateway without a key only within that access boundary.
+
+Alert senders retain the bearer token; the sandbox stores its digest. The alert token permits a message in the alert session and does not grant the agent API access that its server password provides. `noReply` prevents an automatic model response to an incoming alert. The alert text remains in the session and can reach the model as conversation context when a user later writes a prompt there.
 
 ## Development
+
+### Test groups
 
 ```bash
 npm test
 ```
 
-`npm test` runs the docs contract, the compose contract (every published port lies on every address of the host unless `BIND_ADDRESS` names one), the unit tests of the gateway, of the front process and of the plugin against real HTTP servers, the image contract of the headless gateway, and the end-to-end test in [tests/e2e](tests/e2e): a real LiteLLM with a mock model and a master key, the image `mwaeckerlin/hindsight` with a tenant key, the gateway, the sandbox, which answers a prompt and connects both memory banks and the MCP servers of GitHub and Gitea through the gateway, the real [mwaeckerlin/mcp-github] with its `MCP_AUTH_TOKEN`, and [mwaeckerlin/mcp-gitea], whose image is not published yet, as a simulator with the answers the real server gave (`tests/e2e/mcp-simulated/record.mjs`), a second container that delegates a task to the server, with and without the password, a third sandbox with the login link and the alert relay, which takes the Grafana webhook of the Grafana documentation with and without the token, the alerts of a real Alertmanager and a real Grafana, and posts the login link when the subscription model `mysubs/test-model` gets an AuthenticationError from a simulated OpenAI through LiteLLM, and Chromium and Firefox (Playwright in a container), which open the web interface below `/opencode` behind Traefik with ``PathPrefix(`/opencode`)`` and without StripPrefix and at the root, on a network without internet access. The OIDC test in [tests/e2e-oidc](tests/e2e-oidc) puts [mwaeckerlin/reverse-proxy] and an oauth2-proxy with the entries of [OIDC Sign-In](#oidc-sign-in) in front of two sandboxes without a server password, one at the root and one below `/opencode`: the page and the API send the browser to the identity provider with PKCE, and the alert relay takes an alert with its token and refuses one without it, without a sign-in; the stack holds no identity provider, so the test ends where the oauth2-proxy sends the browser to it, and [mwaeckerlin/reverse-proxy] tests the sign-in itself against Authentik. The browser tests open Chromium and Firefox through Playwright with fixtures of their own in `tests/e2e/browser/conftest.py`, as the tests of `mwaeckerlin/openclaw` do. The images are published for `linux/amd64` and `linux/arm64` by the reusable workflow of [mwaeckerlin/scratch](https://github.com/mwaeckerlin/scratch#publishing-on-docker-hub).
+The groups run in this order: `docs`, `compose`, `unit`, `run-all`, `ownership`, `image`, `e2e` and `oidc`. They cover document references, Compose configuration, application units, the group driver, runner ownership, the headless gateway image, browser/HTTP integration and OIDC routing. [TESTS.md](TESTS.md) maps cases to their feature numbers. The image, E2E and OIDC runners each build their own private images; they do not require a preceding shared publication build.
 
-A red group does not stop the groups after it. `npm test -- --list` prints the groups in their order (`docs`, `compose`, `unit`, `image`, `e2e`, `oidc`), and `npm test -- --from <group> --to <group>` runs a part of them, both named groups included, such as the rest of a run that was interrupted:
+The E2E stack includes LiteLLM with a simulated model provider, Hindsight, the gateway and sandbox, a delegating agent, Grafana and Alertmanager. It exercises prompt responses, memory banks, credential separation, alerts and the subscription login link. GitHub uses the real `mwaeckerlin/mcp-github` image; the Gitea fixture uses recorded MCP responses from `tests/e2e/mcp-simulated/record.mjs`.
+
+Chromium and Firefox run through Playwright in a container. The browser suite covers the root interface, `/opencode` behind Traefik without StripPrefix, and subscription links. The separate OIDC stack tests the [documented reverse-proxy configuration](#oidc-sign-in) at the root and below a base path. It verifies redirects to the identity provider with PKCE and the alert relay's own token checks. That stack contains no identity provider and does not complete a provider sign-in. The reverse-proxy project tests its integration with Authentik.
+
+A red test group does not prevent later groups from running. List the groups or resume at a named group:
 
 ```bash
+npm test -- --list
 npm test -- --from image
 ```
 
+`npm test -- --from <group> --to <group>` includes both named groups. Unknown groups, a missing group argument and a reversed range are rejected. A failed selected group leaves later selected groups running; the driver returns failure if any selected group failed.
+
+### Test ownership
+
+The E2E, OIDC and Swarm runners use checkout-derived Compose projects, private build tags and locks held through cleanup. Containers, idle volumes and networks carry owner and queue labels. Removal requires successful container discovery and matching ownership, plus independent project-label and exact project-prefix discovery for volumes and networks. Missing, foreign or mixed owners and failed discovery preserve the resources and fail the run. The name-prefix check excludes unrelated names that merely contain the project name.
+
+Default cleanup removes the owned stack, volumes and private images. Failed image discovery cannot count as confirmed absence. Cleanup failure fails an otherwise successful run and preserves an existing failure status. `npm run test:e2e -- --keep` preserves the stack and images for inspection; `--reuse` checks ownership before reusing that stack. The delegated-network address prefix comes from the checkout identity, and the Compose fixture uses that prefix for its subnet and simulated virtual address.
+
+Image checks register cleanup before building and label interpreter probes by check run. Cleanup discovers those probes by full container ID after interruption. Bash performs signal cleanup after its foreground child ends; the lock stays held until cleanup completes. The controlled ownership suite verifies these paths, explicit Compose user precedence, failed JSON measurements and successful/refused/unmeasured observations. It complements the actual image, browser, HTTP and OIDC tests. A second INT or TERM during cleanup is ignored, so the removal ends and the lock is released only after it.
+
+### Dependency audit
+
+```bash
+npm run test:audit
+```
+
+The audit checks the Python packages of the browser tests with pip-audit in an unprivileged container and keeps the JSON report, the messages and the exit status in `build/audit/`. It runs apart from `npm test` and needs `jq` on the host. A reported vulnerability or a package pip-audit skipped fails it.
+
+### Swarm verification
+
+The separate `tests/run-swarm.sh` builds `Dockerfile.sandbox` through its resolved project path, then exercises `vip` and `dnsrr` aliases inside its test daemon. It checks health and API reachability from the agents' overlay network. It remains outside `npm test` and requires the existing privileged Docker-in-Docker or Sysbox deployment choice. Controlled runner checks establish the selected Dockerfile and invocation; they do not establish a successful native Swarm run.
+
+### Publishing
+
+The shared [publication workflow](https://github.com/mwaeckerlin/scratch#publishing-on-docker-hub) builds and publishes both images for `linux/amd64` and `linux/arm64`.
+
 ## Internals
 
-### Base Path Mechanism
+### Base path mechanism
 
-OpenCode ships as one compiled Bun executable with its web interface embedded; its documentation names no base path setting, and no module can be loaded ahead of its server. The interface requests its files root-absolute (`/assets/…`), addresses the server through the origin of the page (`/session`, `/global/event`, `/pty/…`), and its router reads `location.pathname` without a base. With `OPENCODE_BASE_PATH`, the entrypoint therefore starts a small front process in Node.js, which the base image carries, and the same process carries the login link and the alert relay:
+OpenCode embeds its web interface in a compiled Bun executable. Its documented configuration has no base path setting. The interface requests assets and API endpoints from the origin root, such as `/assets/…`, `/session`, `/global/event` and `/pty/…`; its router reads `location.pathname` without a base path. With `OPENCODE_BASE_PATH`, the entrypoint starts a Node.js front process that adapts these requests. The same process provides the subscription login link and alert relay:
 
 - **Front process** (`base-path/serve.mjs`): starts `opencode web` on `127.0.0.1:14096` and listens on `OPENCODE_PORT` once OpenCode answers. It takes the base path off every request and websocket upgrade below it, puts it in front of every root-absolute `Location`, and answers the bare path with a 308 to its slash form. Requests outside the base path reach OpenCode unchanged, for the health check and the agents of the stack. It stops with OpenCode, and OpenCode with it.
 - **Page and files** (`base-path/configuration.mjs`): below the base path the front process writes `<script src="/opencode/opencode-base-path.js">` as the first element of the head and puts the base path in front of the `src` and `href` of the page, in front of every `url(/…)` of the stylesheets, and makes the icons of the web manifest relative to it. The content security policy of OpenCode allows only scripts of its own origin and its inline theme script, so the browser script is a file of the origin and the theme script keeps its text and its hash.
 - **Requests of the bundle** (`base-path/opencode-base-path.js`): the script, loaded before the bundle, takes the base path from its own address and puts it in front of every root-absolute URL of the own origin in `fetch`, `XMLHttpRequest`, `WebSocket`, `EventSource`, workers, `window.open`, `sendBeacon`, the history, the `src`, `href` and `action` of elements, including those the bundle clones from its templates, and, with the Navigation API, a document navigation.
 - **Router** (`base-path/patch-upstream.mjs`): the front process gives the router factory of Solid Router the base path when it serves the bundle, so routes, links and navigations of the interface lie below it. The patch matches the code by a pattern that does not depend on the names the minifier chose; a script that carries it more than once answers 502 with file and text. The image build starts the OpenCode of the image, reads its page, bundle and stylesheet, and stops with file and text when the router code is not there exactly once or the page or a stylesheet keeps a root-absolute address the front process does not adjust.
 
-The browser script itself is served without the server password, as it contains nothing but this code. A request below the base path asks OpenCode for plain text, so the front process can adjust the page, the stylesheets and the bundle; a reverse proxy in front may compress them again.
+The browser script contains only the URL adaptation code and is served without the server password. For requests below the base path, the front process asks OpenCode for uncompressed responses so it can adjust the HTML, stylesheets and bundle. A reverse proxy can compress the adapted responses.
 
-### Login Link and Alerts
+### Login link and alerts
 
-The front process also starts when `LITELLM_SUBSCRIPTION_LOGIN_URL`, `OPENCODE_ALERT_TOKEN_SHA256`, `OPENCODE_ALERT_PORT` or `OPENCODE_LISTEN_HOST` is set, without a base path too; with `OPENCODE_LISTEN_HOST` it resolves the name at start, waiting at most `OPENCODE_LISTEN_TIMEOUT` seconds, and opens one listener on the address of the container in each network the resolved addresses lie in, and one on `127.0.0.1`, so a network connected later reaches the web interface only after a restart. Measured with Docker Compose: a name that resolves to the container itself, and a name that resolves to another address of the subnet of the network, which no container holds, as the name of a Swarm service with `endpoint_mode: vip` resolves to its virtual address; the container binds its own address in that network, gets healthy and answers there, and answers nothing on its other networks. Not measured: a real Swarm stack with `endpoint_mode: vip`, because its test needs a privileged container or Sysbox, and this host has neither; OpenCode then listens on `127.0.0.1:14096` behind it, and every request outside its own paths reaches OpenCode unchanged.
+The front process also starts without a base path when `LITELLM_SUBSCRIPTION_LOGIN_URL`, `OPENCODE_ALERT_TOKEN_SHA256`, `OPENCODE_ALERT_PORT`, `OPENCODE_ALERT_HOST` or `OPENCODE_LISTEN_HOST` is set. OpenCode then listens behind it on `127.0.0.1:14096`. Requests outside the front process's own endpoints reach OpenCode unchanged.
 
-- **Login link** (`base-path/configuration.mjs`, `base-path/opencode-login-link.css`): the front process writes a bar `<nav id="litellm-subscription-bar">` with the link `<a id="litellm-subscription-login">` as the first element of the body of every page, and a stylesheet of its own origin at the end of the head; the content security policy of OpenCode allows stylesheets of the origin, and the link needs no script. The bar is 1.75rem high above the interface, whose height the stylesheet shortens by as much, so the link covers no tab and no control at any width; a link laid over the window covers the open tab of a session on a phone. Colours and type come from OpenCode's own tokens, so the bar follows the light and the dark scheme. Below a base path the browser script leaves its address as it is (`data-opencode-keep-url`), also where the login page lies on the same host outside the base path. A request of a page at the root asks OpenCode for plain text so the link can be written in; every other request at the root keeps its encoding.
-- **Alert relay** (`base-path/serve.mjs`): `/alert`, at the root and below the base path, compares the SHA-256 digest of the bearer token with `OPENCODE_ALERT_TOKEN_SHA256` in constant time, reads at most `OPENCODE_ALERT_MAX_BYTES`, and posts the text to OpenCode's `POST /session/:id/message` with `noReply: true` and the server password. On start it lists the sessions (`GET /session`) and takes the newest top-level session with the title, or creates it (`POST /session`); where OpenCode answers 404 for the session, which it does for a deleted one, it searches again once. OpenCode answers its health check before its first session request, which loads the project and its plugins and took more than 30 seconds in the end-to-end stack, so the search repeats after 1, 2, 5, 10 and 30 seconds and then every minute until OpenCode answers, and the log reports the session once it is found; an alert that arrives meanwhile waits for the same search.
-- **Plugin** (`plugin/subscription-login.js`, in the image at `/usr/local/lib/opencode-config/plugins/`, the directory `OPENCODE_CONFIG_DIR` names): OpenCode loads it from there, also read-only. The plugin remembers the model of the last answer of each session from `message.updated` and reacts to `session.error`. Measured with OpenCode 1.19.4 in the image against a LiteLLM that answered 401: `session.error` carries the session and the error, `{"name": "APIError", "data": {"message": "<the message of LiteLLM>", "statusCode": 401, "isRetryable": false, "responseBody": "<the body of LiteLLM>"}}`, and no model; the model stands in the `message.updated` of the answer, which arrives before it. A retryable answer of LiteLLM (500) OpenCode retried five times, over 73 seconds, before `session.error` followed. The plugin posts through the client OpenCode hands it, which also works with a server password, and the message did not start the model. OpenCode calls every export of a plugin file as a plugin, so the file exports the plugin alone.
+With `OPENCODE_LISTEN_HOST`, the front process waits up to `OPENCODE_LISTEN_TIMEOUT` seconds for the name to resolve. It binds the container's own address in each network containing a resolved address, plus `127.0.0.1`. A network connected later requires a restart before the web interface becomes reachable there. The Compose integration cases use names resolving to the container itself and to an unused address in the same subnet. They check health and access on the selected network and refusal on other networks. This exercises subnet selection for a Swarm-shaped address; native `vip` and `dnsrr` behavior belongs to the separate Swarm test.
+
+- **Login link** (`base-path/configuration.mjs`, `base-path/opencode-login-link.css`): the front process writes a bar `<nav id="litellm-subscription-bar">` with the link `<a id="litellm-subscription-login">` as the first element of the body of every page, and a stylesheet of its own origin at the end of the head. The content security policy permits that stylesheet; the link needs no script. Its reserved height is 1.75rem plus the device's top safe-area inset, and the interface receives the remaining viewport height. The stylesheet assigns the bar its own space above the interface. Colours and type use OpenCode's tokens for the light and dark schemes. Below a base path the browser script preserves the link's address through `data-opencode-keep-url`, including a login page on the same host outside the base path. At the root, the front process requests uncompressed page content to insert the link; other responses retain their negotiated encoding.
+- **Alert relay** (`base-path/serve.mjs`): `/alert`, at the root and below the base path, compares the SHA-256 digest of the bearer token with `OPENCODE_ALERT_TOKEN_SHA256` in constant time, reads at most `OPENCODE_ALERT_MAX_BYTES`, and posts the text to OpenCode's `POST /session/:id/message` with `noReply: true` and the server password. On start it lists the sessions (`GET /session`) and takes the newest top-level session with the title, or creates it (`POST /session`). A 404 from a deleted session triggers one new search. Initial session loading can lag behind the health check. The search repeats after 1, 2, 5, 10 and 30 seconds and then every minute until OpenCode answers. The log reports the session once found; an alert that arrives meanwhile waits for the same search.
+- **Plugin** (`plugin/subscription-login.js`, in the image at `/usr/local/lib/opencode-config/plugins/`, selected by `OPENCODE_CONFIG_DIR`): OpenCode loads the plugin from that directory, including when it is read-only. The plugin remembers each session's last assistant model from `message.updated` and reacts to `session.error`. Its recorded APIError fixture includes the session, error message, status, retryability and response body; the model comes from the preceding message update. OpenCode handles retryable upstream failures before the final error event. The plugin uses the supplied client to post the notice with `noReply: true`, including when a server password is configured. The file exports only the plugin because OpenCode invokes every export as a plugin.
 
 ## Licence
 
-The MIT licence in [LICENSE](LICENSE) covers the files of this repository. OpenCode itself is MIT licensed as well.
+The MIT licence in [LICENSE](LICENSE) covers this repository. OpenCode 1.19.4 also uses the [MIT licence](https://github.com/anomalyco/opencode/blob/v1.19.4/LICENSE).
 
 [mwaeckerlin/opencode]: https://hub.docker.com/r/mwaeckerlin/opencode "get the image from docker hub"
 [OpenCode]: https://opencode.ai

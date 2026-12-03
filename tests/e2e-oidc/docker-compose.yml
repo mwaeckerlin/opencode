@@ -5,25 +5,37 @@
 # the stack: the oauth2-proxy finds it without discovery, and the test ends
 # where the oauth2-proxy sends the browser to it. The alert token, the client
 # secret and the cookie secret are test values of this stack only.
-name: opencode-e2e-oidc
+# The project name and the image tags come from tests/stack.sh, one set per
+# checkout; the runner removes only a stack whose containers carry its owner.
+x-labels: &labels
+  claude.machine-run: ${PACTA_LOCK_HOLDER_MACHINE:-}
+  opencode.e2e-owner: ${E2E_OWNER:?run the stack through tests/run-oidc-e2e.sh}
 
 x-sandbox: &sandbox
-  image: mwaeckerlin/opencode:sandbox
+  labels: *labels
+  image: ${E2E_IMAGE_SANDBOX:?run the stack through tests/run-oidc-e2e.sh}
 
 services:
   # without keys and without a reachable LiteLLM: the test makes no model call
   opencode-gateway:
-    image: mwaeckerlin/opencode:gateway
+    labels: *labels
+    image: ${E2E_IMAGE_GATEWAY:?run the stack through tests/run-oidc-e2e.sh}
+    build:
+      context: ../..
+      dockerfile: Dockerfile.gateway
     networks:
       - sandbox
 
   # no server password: the sign-in at the identity provider is the only one
   opencode-root:
     <<: *sandbox
+    build:
+      context: ../..
+      dockerfile: Dockerfile.sandbox
     environment:
       OPENCODE_GATEWAY_URL: http://opencode-gateway:8080
       OPENCODE_MODELS: test-model
-      OPENCODE_ALERT_TOKEN_SHA256: ${OPENCODE_E2E_ALERT_TOKEN_SHA256}
+      OPENCODE_ALERT_TOKEN_SHA256: ${OPENCODE_E2E_ALERT_TOKEN_SHA256:?run the stack through tests/run-oidc-e2e.sh}
       OPENCODE_LISTEN_HOST: opencode-root-proxy
     networks:
       sandbox: {}
@@ -36,7 +48,7 @@ services:
       OPENCODE_GATEWAY_URL: http://opencode-gateway:8080
       OPENCODE_MODELS: test-model
       OPENCODE_BASE_PATH: /opencode
-      OPENCODE_ALERT_TOKEN_SHA256: ${OPENCODE_E2E_ALERT_TOKEN_SHA256}
+      OPENCODE_ALERT_TOKEN_SHA256: ${OPENCODE_E2E_ALERT_TOKEN_SHA256:?run the stack through tests/run-oidc-e2e.sh}
       OPENCODE_LISTEN_HOST: opencode-below-proxy
     networks:
       sandbox: {}
@@ -44,7 +56,9 @@ services:
         aliases: [opencode-below-proxy]
 
   reverse-proxy:
+    labels: *labels
     image: mwaeckerlin/reverse-proxy
+    user: somebody
     environment:
       DHPARAM: "512"
       FORWARD: |-
@@ -64,6 +78,7 @@ services:
         aliases: [opencode.example.com, swarm.example.com]
 
   oauth2-proxy:
+    labels: *labels
     image: quay.io/oauth2-proxy/oauth2-proxy:latest
     user: "65532:65532"
     environment:
@@ -109,12 +124,18 @@ secrets:
   oidc_cookie_secret:
     environment: OPENCODE_E2E_OIDC_COOKIE_SECRET
 
+# the networks carry the owner as well: tests/stack.sh removes nothing of the
+# project that lacks it
 networks:
   sandbox:
     internal: true
+    labels: *labels
   proxy-opencode:
     internal: true
+    labels: *labels
   proxy-oauth2:
     internal: true
+    labels: *labels
   clients:
     internal: true
+    labels: *labels

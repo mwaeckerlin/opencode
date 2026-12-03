@@ -54,7 +54,7 @@ test("a failed subscription model gets the login link in its session, without an
     path: { id: "ses_a" },
     body: {
       noReply: true,
-      parts: [{ type: "text", text: `The subscription model mysubs/gpt-5 failed: ${ERROR.data.message}\n\nSign in to the subscriptions again: ${LOGIN}` }],
+      parts: [{ type: "text", text: `The subscription model mysubs/gpt-5 failed: ${ERROR.data.message}\n\nSign in again: ${LOGIN}` }],
     },
   }]);
 });

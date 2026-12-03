@@ -226,7 +226,7 @@ export function alertText(body, contentType = "", loginUrl = "") {
     text = JSON.stringify(payload, null, 2);
   }
   if (!text) return "";
-  return loginUrl ? `${text}\n\nSign in to the subscriptions again: ${loginUrl}` : text;
+  return loginUrl ? `${text}\n\nSign in again: ${loginUrl}` : text;
 }
 
 // An attribute value in the page.

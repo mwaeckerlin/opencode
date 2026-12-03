@@ -7,11 +7,27 @@
 # OpenAI refuses its expired login; a real Alertmanager and a real Grafana
 # that send alerts; Chromium and Firefox. The keys, the passwords and the
 # alert token are test values of this stack only.
-name: opencode-e2e
+# The project name, the image tags and the subnet come from tests/stack.sh,
+# one set per checkout. The machine queue attributes the containers to the run
+# that started them, and the runner removes only a stack whose containers carry
+# its owner.
+x-labels: &labels
+  claude.machine-run: ${PACTA_LOCK_HOLDER_MACHINE:-}
+  opencode.e2e-owner: ${E2E_OWNER:?run the stack through tests/run-e2e.sh}
+
+x-sandbox: &sandbox
+  labels: *labels
+  image: ${E2E_IMAGE_SANDBOX:?run the stack through tests/run-e2e.sh}
+
+x-gateway: &gateway
+  labels: *labels
+  image: ${E2E_IMAGE_GATEWAY:?run the stack through tests/run-e2e.sh}
 
 services:
   litellm:
+    labels: *labels
     image: ghcr.io/berriai/litellm:main-latest
+    user: "65532:65532"
     command: ["--config", "/etc/litellm.yaml", "--port", "4000"]
     configs:
       - source: litellm
@@ -24,7 +40,7 @@ services:
   # OpenAI, which no container can run, as it answers a subscription whose
   # login expired and a request it refuses
   openai-simulated:
-    image: mwaeckerlin/opencode:gateway
+    <<: *gateway
     entrypoint: ["/usr/bin/node", "/etc/openai-simulated.cjs"]
     configs:
       - source: openai-simulated
@@ -33,7 +49,9 @@ services:
       - services
 
   hindsight:
+    labels: *labels
     image: mwaeckerlin/hindsight
+    user: somebody
     environment:
       HINDSIGHT_API_WORKER_ID: hindsight
       HINDSIGHT_API_LLM_PROVIDER: mock
@@ -49,17 +67,23 @@ services:
   # lists its tools without calling GitHub; it demands the token of its
   # MCP_AUTH_TOKEN, which the gateway holds
   mcp-github:
+    labels: *labels
     image: mwaeckerlin/mcp-github
+    user: somebody
     environment:
-      MCP_AUTH_TOKEN: ${OPENCODE_E2E_MCP_GITHUB_TOKEN}
+      MCP_AUTH_TOKEN: ${OPENCODE_E2E_MCP_GITHUB_TOKEN:?run the stack through tests/run-e2e.sh}
     networks:
       - services
 
   # mwaeckerlin/mcp-gitea as an MCP client sees it, with the answers the real
   # server gave (mcp-simulated/record.mjs), until its image is published
   mcp-gitea-simulated:
-    build: mcp-simulated
-    image: mwaeckerlin/opencode-e2e-mcp-simulated
+    labels: *labels
+    build:
+      context: mcp-simulated
+      args:
+        GATEWAY_IMAGE: ${E2E_IMAGE_GATEWAY:?run the stack through tests/run-e2e.sh}
+    image: ${E2E_IMAGE_MCP_SIMULATED:?run the stack through tests/run-e2e.sh}
     environment:
       MCP_SIMULATED_FORGE: gitea
     networks:
@@ -67,7 +91,10 @@ services:
 
   # GitHub with its token, Gitea without any, GitLab not set
   opencode-gateway:
-    image: mwaeckerlin/opencode:gateway
+    <<: *gateway
+    build:
+      context: ../..
+      dockerfile: Dockerfile.gateway
     environment:
       LITELLM_URL: http://litellm:4000
       HINDSIGHT_URL: http://hindsight:8888
@@ -88,7 +115,10 @@ services:
       services: {}
 
   opencode-sandbox:
-    image: mwaeckerlin/opencode:sandbox
+    <<: *sandbox
+    build:
+      context: ../..
+      dockerfile: Dockerfile.sandbox
     environment:
       OPENCODE_GATEWAY_URL: http://opencode-gateway:8080
       OPENCODE_MODELS: test-model
@@ -107,14 +137,14 @@ services:
   # it behind the proxy, with the login link on the origin of the proxy and the
   # alert relay
   opencode-base-path:
-    image: mwaeckerlin/opencode:sandbox
+    <<: *sandbox
     environment:
       OPENCODE_GATEWAY_URL: http://opencode-gateway:8080
       OPENCODE_MODELS: test-model
       OPENCODE_BASE_PATH: /opencode
       OPENCODE_SERVER_PASSWORD_FILE: /run/secrets/server_password
-      LITELLM_SUBSCRIPTION_LOGIN_URL: http://proxy:8080/litellm/mysubs
-      OPENCODE_ALERT_TOKEN_SHA256: ${OPENCODE_E2E_ALERT_TOKEN_SHA256}
+      LITELLM_SUBSCRIPTION_LOGIN_URL: ${OPENCODE_E2E_LOGIN_URL:?run the stack through tests/run-e2e.sh}
+      OPENCODE_ALERT_TOKEN_SHA256: ${OPENCODE_E2E_ALERT_TOKEN_SHA256:?run the stack through tests/run-e2e.sh}
     secrets:
       - server_password
     networks:
@@ -124,13 +154,13 @@ services:
   # the same image at the root with the login link, the alert relay and the
   # plugin; mysubs/test-model fails the way a subscription model fails
   opencode-subscription:
-    image: mwaeckerlin/opencode:sandbox
+    <<: *sandbox
     environment:
       OPENCODE_GATEWAY_URL: http://opencode-gateway:8080
       OPENCODE_MODELS: test-model,mysubs/test-model,broken-model
       OPENCODE_SERVER_PASSWORD_FILE: /run/secrets/server_password
-      LITELLM_SUBSCRIPTION_LOGIN_URL: http://proxy:8080/litellm/mysubs
-      OPENCODE_ALERT_TOKEN_SHA256: ${OPENCODE_E2E_ALERT_TOKEN_SHA256}
+      LITELLM_SUBSCRIPTION_LOGIN_URL: ${OPENCODE_E2E_LOGIN_URL:?run the stack through tests/run-e2e.sh}
+      OPENCODE_ALERT_TOKEN_SHA256: ${OPENCODE_E2E_ALERT_TOKEN_SHA256:?run the stack through tests/run-e2e.sh}
     secrets:
       - server_password
     networks:
@@ -143,11 +173,11 @@ services:
   # network alerting alone and the web interface on the address of the
   # network agents alone
   opencode-isolated:
-    image: mwaeckerlin/opencode:sandbox
+    <<: *sandbox
     environment:
       OPENCODE_GATEWAY_URL: http://opencode-gateway:8080
       OPENCODE_MODELS: test-model
-      OPENCODE_ALERT_TOKEN_SHA256: ${OPENCODE_E2E_ALERT_TOKEN_SHA256}
+      OPENCODE_ALERT_TOKEN_SHA256: ${OPENCODE_E2E_ALERT_TOKEN_SHA256:?run the stack through tests/run-e2e.sh}
       OPENCODE_ALERT_PORT: "4097"
       OPENCODE_ALERT_HOST: opencode-isolated-alerting
       OPENCODE_LISTEN_HOST: opencode-isolated-agents
@@ -160,26 +190,26 @@ services:
 
   # a sandbox whose listen host resolves the way a Swarm service with
   # endpoint_mode vip resolves: to an address of its network that is not its
-  # own, 10.250.77.2, which no container holds, while the sandbox holds
-  # 10.250.77.20; it also stands on the network of the alerts
+  # own, <prefix>.2, which no container holds, while the sandbox holds
+  # <prefix>.20; it also stands on the network of the alerts
   opencode-vip:
-    image: mwaeckerlin/opencode:sandbox
+    <<: *sandbox
     environment:
       OPENCODE_GATEWAY_URL: http://opencode-gateway:8080
       OPENCODE_MODELS: test-model
       OPENCODE_LISTEN_HOST: opencode-vip-service
     extra_hosts:
-      - "opencode-vip-service:10.250.77.2"
+      - "opencode-vip-service:${E2E_DELEGATION_PREFIX:?run the stack through tests/run-e2e.sh}.2"
     networks:
       delegation:
-        ipv4_address: 10.250.77.20
+        ipv4_address: ${E2E_DELEGATION_PREFIX:?run the stack through tests/run-e2e.sh}.20
       alerting: {}
 
   # a sandbox whose listen host is another service, late-peer, which
   # tests/run-e2e.sh starts only after the sandbox waits for its name, as a
   # Swarm starts a service behind a name later
   opencode-late:
-    image: mwaeckerlin/opencode:sandbox
+    <<: *sandbox
     environment:
       OPENCODE_GATEWAY_URL: http://opencode-gateway:8080
       OPENCODE_MODELS: test-model
@@ -191,7 +221,8 @@ services:
   # any running container on the network agents, here the simulated MCP
   # server of Gitea
   late-peer:
-    image: mwaeckerlin/opencode-e2e-mcp-simulated
+    labels: *labels
+    image: ${E2E_IMAGE_MCP_SIMULATED:?run the stack through tests/run-e2e.sh}
     environment:
       MCP_SIMULATED_FORGE: gitea
     networks:
@@ -201,7 +232,7 @@ services:
   # it starts once with the stack and waits; tests/run-e2e.sh runs every
   # request in it with `exec`, as in the other clients below
   agent-client:
-    image: mwaeckerlin/opencode:sandbox
+    <<: *sandbox
     entrypoint: ["sleep", "infinity"]
     init: true
     healthcheck:
@@ -212,7 +243,7 @@ services:
   # a sender of webhooks and of requests to Alertmanager and Grafana, on their
   # network; it holds the alert token, which the sandbox never sees
   alert-sender:
-    image: mwaeckerlin/opencode:sandbox
+    <<: *sandbox
     entrypoint: ["sleep", "infinity"]
     init: true
     healthcheck:
@@ -222,7 +253,9 @@ services:
 
   # Alertmanager sends every alert to the relay with the token from its file
   alertmanager:
+    labels: *labels
     image: prom/alertmanager:latest
+    user: nobody
     command: ["--config.file=/etc/alertmanager/alertmanager.yml", "--storage.path=/alertmanager"]
     configs:
       - source: alertmanager
@@ -234,9 +267,11 @@ services:
 
   # Grafana tests a webhook contact point against the relay
   grafana:
+    labels: *labels
     image: grafana/grafana:latest
+    user: "472"
     environment:
-      GF_SECURITY_ADMIN_PASSWORD: ${OPENCODE_E2E_GRAFANA_PASSWORD}
+      GF_SECURITY_ADMIN_PASSWORD: ${OPENCODE_E2E_GRAFANA_PASSWORD:?run the stack through tests/run-e2e.sh}
       GF_ANALYTICS_REPORTING_ENABLED: "false"
       GF_ANALYTICS_CHECK_FOR_UPDATES: "false"
     networks:
@@ -244,23 +279,25 @@ services:
 
   # Traefik with the route of the deployment: PathPrefix(`/opencode`), no StripPrefix
   proxy:
+    labels: *labels
     build: proxy
-    image: mwaeckerlin/opencode-e2e-proxy
+    image: ${E2E_IMAGE_PROXY:?run the stack through tests/run-e2e.sh}
     user: "65534:65534"
     networks:
       - web
 
   # Chromium through the proxy below /opencode, and at the root without a base path
   browser:
+    labels: *labels
     build: browser
-    image: mwaeckerlin/opencode-e2e-browser
+    image: ${E2E_IMAGE_BROWSER:?run the stack through tests/run-e2e.sh}
     environment:
       PROXY_URL: http://proxy:8080
       PREFIX: /opencode
       ROOT_URL: http://opencode-sandbox:4096
       SUBSCRIPTION_URL: http://opencode-subscription:4096
-      LOGIN_URL: http://proxy:8080/litellm/mysubs
-      OPENCODE_E2E_SERVER_PASSWORD: ${OPENCODE_E2E_SERVER_PASSWORD}
+      LOGIN_URL: ${OPENCODE_E2E_LOGIN_URL:?run the stack through tests/run-e2e.sh}
+      OPENCODE_E2E_SERVER_PASSWORD: ${OPENCODE_E2E_SERVER_PASSWORD:?run the stack through tests/run-e2e.sh}
     entrypoint: ["sleep", "infinity"]
     init: true
     networks:
@@ -269,7 +306,7 @@ services:
   # an agent that delegates development, as the Hermes and OpenClaw gateways
   # do: it reaches the OpenCode server over a network of its own and attaches
   delegating-agent:
-    image: mwaeckerlin/opencode:sandbox
+    <<: *sandbox
     entrypoint: ["sleep", "infinity"]
     init: true
     healthcheck:
@@ -358,25 +395,33 @@ secrets:
   server_password:
     environment: OPENCODE_E2E_SERVER_PASSWORD
 
+# the networks carry the owner as well: tests/stack.sh removes nothing of the
+# project that lacks it
 networks:
   sandbox:
     internal: true
-  # a fixed subnet, so opencode-vip holds a fixed address and its listen host
-  # can point at another address of the same subnet; containers without a
-  # fixed address get theirs from the upper half
+    labels: *labels
+  # a fixed subnet of the checkout, so opencode-vip holds a fixed address and
+  # its listen host can point at another address of the same subnet; containers
+  # without a fixed address get theirs from the upper half
   delegation:
     internal: true
+    labels: *labels
     ipam:
       config:
-        - subnet: 10.250.77.0/24
-          ip_range: 10.250.77.128/25
+        - subnet: ${E2E_DELEGATION_PREFIX:?run the stack through tests/run-e2e.sh}.0/24
+          ip_range: ${E2E_DELEGATION_PREFIX:?run the stack through tests/run-e2e.sh}.128/25
   # the proxy, the browser and the three web interfaces, without internet access
   web:
     internal: true
+    labels: *labels
   # the senders of the alerts, Alertmanager, Grafana and the sandboxes that take them
   alerting:
     internal: true
+    labels: *labels
   # the agents that share the central OpenCode without a password
   agents:
     internal: true
+    labels: *labels
   services:
+    labels: *labels

@@ -1,14 +1,19 @@
 # Swarm stack of tests/run-swarm.sh: a Docker daemon of its own, in which the
-# script starts a single node Swarm with the image mwaeckerlin/opencode:sandbox
-# that it hands over from the daemon of the host. A Swarm resolves the name of
-# a service and its alias to the virtual address of the service, which no
-# container holds, and OPENCODE_LISTEN_HOST has to work there as well.
+# script starts a single node Swarm with the sandbox image it built and hands
+# over from the daemon of the host. A Swarm resolves the name of a service and
+# its alias to the virtual address of the service, which no container holds,
+# and OPENCODE_LISTEN_HOST has to work there as well.
 #
 # The daemon serves this test alone, holds no secret and publishes no port.
-name: opencode-swarm
+# The project name comes from tests/stack.sh, one per checkout, and the runner
+# removes only a stack whose containers carry its owner.
+x-labels: &labels
+  claude.machine-run: ${PACTA_LOCK_HOLDER_MACHINE:-}
+  opencode.e2e-owner: ${E2E_OWNER:?run the stack through tests/run-swarm.sh}
 
 services:
   dind:
+    labels: *labels
     image: docker:dind
     # privileged and root, the one exception of this project: a Swarm with an
     # overlay network needs network namespaces, VXLAN and iptables of its own.
@@ -28,5 +33,12 @@ services:
     volumes:
       - docker:/var/lib/docker
 
+# the volume and the network carry the owner as well: tests/stack.sh removes
+# nothing of the project that lacks it
 volumes:
   docker:
+    labels: *labels
+
+networks:
+  default:
+    labels: *labels

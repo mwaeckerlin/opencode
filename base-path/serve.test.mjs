@@ -313,7 +313,7 @@ test("an alert with the token goes into the alert session without an answer of t
   assert.equal(parts.length, 1);
   assert.equal(parts[0].type, "text");
   assert.match(parts[0].text, /^\[FIRING:2\]  \(blue\)\n\n\*\*Firing\*\*/);
-  assert.match(parts[0].text, /\n\nSign in to the subscriptions again: https:\/\/swarm-01\/litellm\/mysubs$/);
+  assert.match(parts[0].text, /\n\nSign in again: https:\/\/swarm-01\/litellm\/mysubs$/);
   // the front process calls OpenCode with the server password, never with the alert token
   assert.ok(seen.authorization.every((value) => value === authorization), seen.authorization);
 });
@@ -390,7 +390,7 @@ test("the alert port answers /alert and 404 for every other path, which never re
     assert.deepEqual(await response.json(), { error: "this port answers /alert alone" });
   }
   assert.equal(seen.authorization.length, before, "a path other than /alert reached OpenCode");
-  assert.match(seen.messages[0].body.parts[0].text, /Sign in to the subscriptions again: https:\/\/swarm-01\/litellm\/mysubs$/);
+  assert.match(seen.messages[0].body.parts[0].text, /Sign in again: https:\/\/swarm-01\/litellm\/mysubs$/);
 });
 
 test("the front process with an alert port serves alerts there, and the port of the web interface passes /alert on to OpenCode", async (t) => {

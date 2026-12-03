@@ -1,6 +1,6 @@
 {
   "name": "@mwaeckerlin/opencode",
-  "version": "1.0.5",
+  "version": "1.0.6",
   "description": "OpenCode coding agent as Docker images: a sandbox without secrets and a gateway that holds the keys",
   "type": "module",
   "imports": {
@@ -18,7 +18,10 @@
     "test:docs": "bash tests/docs-contract.sh",
     "test:compose": "bash tests/compose-contract.sh",
     "test:unit": "node --test --test-concurrency=2 --test-timeout=30000 gateway/*.test.mjs base-path/*.test.mjs plugin/*.test.mjs lib/*.test.mjs",
-    "test:image": "npm run build && bash tests/image-contract.sh mwaeckerlin/opencode:gateway",
+    "test:run-all": "bash tests/run-all-contract.sh",
+    "test:ownership": "bash tests/stack-ownership.sh",
+    "test:image": "bash tests/images.sh run image-contract gateway",
+    "test:audit": "bash tests/audit.sh",
     "test:e2e": "bash tests/run-e2e.sh",
     "test:oidc": "bash tests/run-oidc-e2e.sh"
   }

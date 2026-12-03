@@ -9,14 +9,21 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
-GROUPS_IN_ORDER=(docs compose unit image e2e oidc)
+GROUPS_IN_ORDER=(docs compose unit run-all ownership image e2e oidc)
 FROM="${GROUPS_IN_ORDER[0]}"
 TO="${GROUPS_IN_ORDER[-1]}"
+# value <option> <number of arguments left>: an option without its group stops the run
+value() {
+    if [[ $2 -lt 2 ]]; then
+        echo "tests/run-all.sh: $1 needs a group, the groups are: ${GROUPS_IN_ORDER[*]}" >&2
+        exit 2
+    fi
+}
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --list) printf '%s\n' "${GROUPS_IN_ORDER[@]}"; exit 0 ;;
-        --from) FROM="${2:-}"; shift 2 ;;
-        --to) TO="${2:-}"; shift 2 ;;
+        --from) value "$1" $#; FROM="$2"; shift 2 ;;
+        --to) value "$1" $#; TO="$2"; shift 2 ;;
         *) echo "usage: tests/run-all.sh [--list] [--from <group>] [--to <group>]" >&2; exit 2 ;;
     esac
 done

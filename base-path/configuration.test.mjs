@@ -167,7 +167,7 @@ test("a Grafana webhook becomes its title and message, with the login link last"
   const payload = JSON.parse(body);
   assert.equal(alertText(body, "application/json"), `${payload.title}\n\n${payload.message.trim()}`);
   assert.equal(alertText(body, "application/json", "https://litellm.example.com/mysubs"),
-    `${payload.title}\n\n${payload.message.trim()}\n\nSign in to the subscriptions again: https://litellm.example.com/mysubs`);
+    `${payload.title}\n\n${payload.message.trim()}\n\nSign in again: https://litellm.example.com/mysubs`);
 });
 
 test("an alert without a message lists its alerts, other JSON and plain text stay as they are", () => {
