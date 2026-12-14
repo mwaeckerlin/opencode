@@ -1,12 +1,17 @@
-# Stack of tests/run-oidc-e2e.sh: mwaeckerlin/reverse-proxy signs in every
-# request to OpenCode through an oauth2-proxy and exempts the alert relay, as
-# the README shows, at the root of opencode.example.com and below the base
-# path /opencode of swarm.example.com. The identity provider is not part of
-# the stack: the oauth2-proxy finds it without discovery, and the test ends
-# where the oauth2-proxy sends the browser to it. The alert token, the client
-# secret and the cookie secret are test values of this stack only.
-# The project name and the image tags come from tests/stack.sh, one set per
-# checkout; the runner removes only a stack whose containers carry its owner.
+# Stack of tests/run-oidc-e2e.sh: Authentik is the identity provider, with its
+# worker and its database. Two front ends sign every request to OpenCode in
+# there and exempt the alert relay, at the root and below the base path
+# /opencode:
+#   - mwaeckerlin/reverse-proxy with an oauth2-proxy, as the README shows, on
+#     opencode.example.com (root) and swarm.example.com (below /opencode);
+#   - Traefik with the forward auth of the embedded Authentik outpost, on
+#     traefik.example.com (root and below /opencode).
+# A browser signs in at Authentik and uses OpenCode; it also opens a variant of
+# the oauth2-proxy with OAUTH2_PROXY_INSECURE_OIDC_ALLOW_UNVERIFIED_EMAIL at its
+# default, on a network of their own. tests/run-oidc-e2e.sh generates every
+# password and secret of the stack for the run. The project
+# name and the image tags come from tests/stack.sh, one set per checkout; the
+# runner removes only a stack whose containers carry its owner.
 x-labels: &labels
   claude.machine-run: ${PACTA_LOCK_HOLDER_MACHINE:-}
   opencode.e2e-owner: ${E2E_OWNER:?run the stack through tests/run-oidc-e2e.sh}
@@ -14,6 +19,35 @@ x-labels: &labels
 x-sandbox: &sandbox
   labels: *labels
   image: ${E2E_IMAGE_SANDBOX:?run the stack through tests/run-oidc-e2e.sh}
+
+x-authentik: &authentik
+  labels: *labels
+  build:
+    context: authentik
+    args:
+      AUTHENTIK_VERSION: ${AUTHENTIK_VERSION:?run the stack through tests/run-oidc-e2e.sh}
+  image: ${E2E_IMAGE_AUTHENTIK:?run the stack through tests/run-oidc-e2e.sh}
+  user: "1000:1000"
+  # Authentik ends when its database goes away during its start, as the first
+  # start of postgres does
+  restart: on-failure
+  environment:
+    AUTHENTIK_SECRET_KEY: file:///run/secrets/authentik_secret_key
+    AUTHENTIK_POSTGRESQL__HOST: authentik-db
+    AUTHENTIK_POSTGRESQL__USER: authentik
+    AUTHENTIK_POSTGRESQL__NAME: authentik
+    AUTHENTIK_POSTGRESQL__PASSWORD: file:///run/secrets/authentik_db_password
+    AUTHENTIK_ERROR_REPORTING__ENABLED: "false"
+    AUTHENTIK_DISABLE_UPDATE_CHECK: "true"
+    # read by the blueprint
+    OPENCODE_E2E_OIDC_CLIENT_SECRET: ${OPENCODE_E2E_OIDC_CLIENT_SECRET:?run the stack through tests/run-oidc-e2e.sh}
+    OPENCODE_E2E_OIDC_USER_PASSWORD: ${OPENCODE_E2E_OIDC_USER_PASSWORD:?run the stack through tests/run-oidc-e2e.sh}
+  secrets:
+    - authentik_secret_key
+    - authentik_db_password
+  depends_on:
+    authentik-db:
+      condition: service_healthy
 
 services:
   # without keys and without a reachable LiteLLM: the test makes no model call
@@ -59,6 +93,9 @@ services:
     labels: *labels
     image: mwaeckerlin/reverse-proxy
     user: somebody
+    # the oauth2-proxy it forwards to restarts until Authentik has applied the
+    # blueprint, and has no address in the meantime
+    restart: on-failure
     environment:
       DHPARAM: "512"
       FORWARD: |-
@@ -77,17 +114,66 @@ services:
       clients:
         aliases: [opencode.example.com, swarm.example.com]
 
-  oauth2-proxy:
+  # Traefik with the forward auth of the embedded Authentik outpost
+  # (tests/e2e-oidc/traefik)
+  traefik:
+    labels: *labels
+    build: traefik
+    image: ${E2E_IMAGE_PROXY:?run the stack through tests/run-oidc-e2e.sh}
+    user: "65534:65534"
+    networks:
+      proxy-opencode: {}
+      clients:
+        aliases: [traefik.example.com]
+
+  # Authentik keeps its cache, tasks and websockets in its database since
+  # 2025.10, so the stack has no Redis
+  authentik-db:
+    labels: *labels
+    image: postgres:latest
+    user: postgres:postgres
+    environment:
+      POSTGRES_USER: authentik
+      POSTGRES_DB: authentik
+      POSTGRES_PASSWORD_FILE: /run/secrets/authentik_db_password
+    secrets:
+      - authentik_db_password
+    healthcheck:
+      # over TCP: the first start initialises the database on a server that
+      # listens on its socket alone, and then restarts it
+      test: [CMD-SHELL, "pg_isready -h 127.0.0.1 -U authentik -d authentik"]
+      interval: 3s
+      timeout: 3s
+      retries: 60
+    networks:
+      - idp
+
+  # the server carries the embedded outpost; the browser, the oauth2-proxy and
+  # Traefik reach it as authentik
+  authentik:
+    <<: *authentik
+    command: server
+    networks:
+      - idp
+      - proxy-oauth2
+      - clients
+
+  # the worker applies the blueprint: user, providers, applications, outpost
+  authentik-worker:
+    <<: *authentik
+    command: worker
+    networks:
+      - idp
+
+  oauth2-proxy: &oauth2-proxy
     labels: *labels
     image: quay.io/oauth2-proxy/oauth2-proxy:latest
     user: "65532:65532"
-    environment:
+    # ends until the blueprint has created the provider it discovers
+    restart: on-failure
+    environment: &oauth2-proxy-environment
       OAUTH2_PROXY_PROVIDER: oidc
-      OAUTH2_PROXY_OIDC_ISSUER_URL: http://auth.example.com/application/o/opencode/
-      OAUTH2_PROXY_SKIP_OIDC_DISCOVERY: "true"
-      OAUTH2_PROXY_LOGIN_URL: http://auth.example.com/application/o/authorize/
-      OAUTH2_PROXY_REDEEM_URL: http://auth.example.com/application/o/token/
-      OAUTH2_PROXY_OIDC_JWKS_URL: http://auth.example.com/application/o/opencode/jwks/
+      OAUTH2_PROXY_OIDC_ISSUER_URL: http://authentik:9000/application/o/opencode/
       OAUTH2_PROXY_CLIENT_ID: opencode
       OAUTH2_PROXY_CLIENT_SECRET_FILE: /run/secrets/oidc_client_secret
       OAUTH2_PROXY_COOKIE_SECRET_FILE: /run/secrets/oidc_cookie_secret
@@ -100,6 +186,8 @@ services:
       OAUTH2_PROXY_CODE_CHALLENGE_METHOD: S256
       OAUTH2_PROXY_SKIP_PROVIDER_BUTTON: "true"
       OAUTH2_PROXY_SESSION_COOKIE_MINIMAL: "true"
+      # Authentik sends email_verified false
+      OAUTH2_PROXY_INSECURE_OIDC_ALLOW_UNVERIFIED_EMAIL: "true"
       # the stack serves plain HTTP
       OAUTH2_PROXY_COOKIE_SECURE: "false"
     secrets:
@@ -108,7 +196,20 @@ services:
     networks:
       - proxy-oauth2
 
-  # the browser and the senders of alerts; it reaches the reverse proxy alone
+  # the same oauth2-proxy with OAUTH2_PROXY_INSECURE_OIDC_ALLOW_UNVERIFIED_EMAIL
+  # at its default, which the browser opens directly: the browser suite and the
+  # log of this oauth2-proxy show that the sign-in at Authentik needs the setting
+  oauth2-proxy-unverified:
+    <<: *oauth2-proxy
+    environment:
+      <<: *oauth2-proxy-environment
+      OAUTH2_PROXY_INSECURE_OIDC_ALLOW_UNVERIFIED_EMAIL: "false"
+      OAUTH2_PROXY_REDIRECT_URL: http://oauth2-proxy-unverified:4180/oauth2/callback
+    networks:
+      - proxy-oauth2
+      - variants
+
+  # the senders of alerts; it reaches the front ends and Authentik alone
   client:
     <<: *sandbox
     entrypoint: ["sleep", "infinity"]
@@ -118,7 +219,29 @@ services:
     networks:
       - clients
 
+  # Chromium and Firefox, which sign in at Authentik and use OpenCode through
+  # both front ends (tests/e2e-oidc/browser)
+  browser:
+    labels: *labels
+    image: ${E2E_IMAGE_BROWSER:?run the stack through tests/run-oidc-e2e.sh}
+    user: tester
+    build:
+      context: browser
+      additional_contexts:
+        e2e-browser: ../e2e/browser
+    entrypoint: ["sleep", "infinity"]
+    init: true
+    environment:
+      OPENCODE_E2E_OIDC_USER_PASSWORD: ${OPENCODE_E2E_OIDC_USER_PASSWORD:?run the stack through tests/run-oidc-e2e.sh}
+    networks:
+      - clients
+      - variants
+
 secrets:
+  authentik_secret_key:
+    environment: OPENCODE_E2E_AUTHENTIK_SECRET_KEY
+  authentik_db_password:
+    environment: OPENCODE_E2E_AUTHENTIK_DB_PASSWORD
   oidc_client_secret:
     environment: OPENCODE_E2E_OIDC_CLIENT_SECRET
   oidc_cookie_secret:
@@ -136,6 +259,14 @@ networks:
   proxy-oauth2:
     internal: true
     labels: *labels
+  # Authentik, its worker and its database
+  idp:
+    internal: true
+    labels: *labels
   clients:
+    internal: true
+    labels: *labels
+  # the browser and oauth2-proxy-unverified
+  variants:
     internal: true
     labels: *labels

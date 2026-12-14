@@ -12,6 +12,6 @@ COPY requirements.txt ./
 RUN /opt/venv/bin/pip install --no-cache-dir -r requirements.txt
 RUN /opt/venv/bin/playwright install --with-deps chromium firefox
 RUN useradd --create-home tester
-COPY conftest.py test_*.py ./
+COPY conftest.py time_limit.py test_*.py ./
 USER tester
 CMD ["/opt/venv/bin/pytest", "-v", "--tb=short", "-W", "error", "-p", "no:cacheprovider"]

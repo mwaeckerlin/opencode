@@ -91,8 +91,8 @@ for mode in vip dnsrr; do
         inner service logs "${service}" 2>&1 | grep -E "OPENCODE_LISTEN_HOST|serving" | tail -n 2
     fi
     # an agent on the network agents reaches the web interface through the alias
-    HEALTH=$(inner run --rm --network agents --entrypoint /usr/bin/curl "${IMAGE}" -fsS -m 30 "http://${alias}:4096/global/health" 2>&1)
-    if grep -q '"healthy":true' <<< "${HEALTH}"; then
+    HEALTH=$(inner run --rm --network agents --entrypoint /usr/bin/curl "${IMAGE}" -fsS -m 30 "http://${alias}:4096/api/info" 2>&1)
+    if grep -q '"version":"' <<< "${HEALTH}"; then
         _pass "swarm_${mode}_reachable_through_the_alias"
     else
         _fail "swarm_${mode}_reachable_through_the_alias" "${HEALTH}"

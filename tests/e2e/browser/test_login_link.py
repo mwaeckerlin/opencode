@@ -6,7 +6,7 @@ import os
 import pytest
 from playwright.sync_api import Page
 
-from conftest import APP, SUBSCRIPTION_URL, record, settled, wait_for
+from conftest import APP, SUBSCRIPTION_URL, open_session, record, settled, wait_for
 
 LOGIN_URL = os.environ.get("LOGIN_URL", "http://proxy:8080/litellm/mysubs")
 
@@ -24,7 +24,7 @@ CONTROLS_UNDER_THE_LINK = """() => {
 
 @pytest.fixture(scope="module", autouse=True)
 def subscription_ready():
-    wait_for(SUBSCRIPTION_URL + "/global/health")
+    wait_for(SUBSCRIPTION_URL + "/api/info")
 
 
 def violations(page):
@@ -35,11 +35,14 @@ def violations(page):
     return found
 
 
-def check_link(page: Page, url):
+def check_link(page: Page, url, session=None):
     refused = violations(page)
     requested, responses = record(page)
-    page.goto(url)
-    settled(page, requested)
+    if session:
+        open_session(page, url, session, requested)
+    else:
+        page.goto(url)
+        settled(page, requested)
     link = page.locator("#litellm-subscription-login")
     assert link.is_visible()
     assert link.inner_text() == "Subscription login"
@@ -86,6 +89,7 @@ def test_login_link_stays_in_the_window_on_a_phone(page: Page):
 
 
 def test_login_link_covers_no_tab_of_a_session(page: Page):
-    # the view of a session carries the tab strip of the interface at the top
+    # the view of a session carries the tab strip of the interface at the top;
+    # the alert session exists from the start of the sandbox
     page.set_viewport_size({"width": 390, "height": 844})
-    check_link(page, SUBSCRIPTION_URL + "/L3dvcmtzcGFjZQ/session")
+    check_link(page, SUBSCRIPTION_URL + "/", session="Alerts")

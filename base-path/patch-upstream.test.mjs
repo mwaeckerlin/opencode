@@ -1,5 +1,5 @@
 // Unit tests of base-path/patch-upstream.mjs: the router patch on the code
-// OpenCode 1.19.4 carries (fixtures/router.js, cut from its bundle), and the
+// OpenCode 2.5.1 carries (fixtures/router.js, cut from its bundle), and the
 // build check against the page it serves (fixtures/index.html).
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -9,49 +9,53 @@ import { PatchError, countAnchor, moduleScripts, patchScript, stylesheets, verif
 
 const fixture = (name) => fs.readFileSync(new URL(`./fixtures/${name}`, import.meta.url), "utf8");
 const ROUTER = fixture("router.js");
+const PAGE = fixture("index.html");
+const BUNDLE = "/_assets/index-mjZ1NlsZ.js";
+const STYLESHEETS = stylesheets(PAGE);
+const files = (html, script) => Object.fromEntries([["/", html], [BUNDLE, script], ...STYLESHEETS.map((name) => [name, ""])]);
 
 test("the router factory takes the base path of the browser script when the application passes none", () => {
   assert.equal(countAnchor(ROUTER), 1);
-  const patched = patchScript("/assets/index-BVEDUzgq.js", ROUTER);
+  const patched = patchScript(BUNDLE, ROUTER);
   assert.ok(patched.startsWith(
-    'const qfe=e=>t=>{const{base:n=globalThis.__opencodeBasePath}=t,r=Yl(()=>t.children),i=E(()=>ej(r(),n||""));let s;const o=Hfe(e,i,()=>s,{base:n,',
+    "tl=e=>t=>{let{base:n=globalThis.__opencodeBasePath}=t,r=D(()=>t.children),i=N(()=>ut(r(),n||``)),a,o=Kn(e,i,()=>a,{base:n,",
   ), patched);
   assert.equal(countAnchor(patched), 0);
 });
 
-test("the patch does not depend on the names the minifier chose", () => {
-  const renamed = ROUTER.replaceAll("Yl(", "a$(").replaceAll("ej(", "Q_(").replace("{const{base:n}=t,", "{const{base:z}=p,").replaceAll("t.children", "p.children").replace('t.base||""', 'p.base||""');
+test("the patch does not depend on the names, the keyword and the quotes the minifier chose", () => {
+  const renamed = ROUTER.replaceAll("D(", "a$(").replaceAll("ut(", "Q_(").replace("{let{base:n}=t,", "{const{base:z}=p,").replaceAll("t.children", "p.children").replace("t.base||``", 'p.base||""');
   assert.equal(countAnchor(renamed), 1);
-  assert.match(patchScript("x.js", renamed), /const\{base:z=globalThis\.__opencodeBasePath\}=p,r=a\$\(\(\)=>p\.children\),i=E\(\(\)=>Q_\(r\(\),z\|\|""\)\)/);
+  assert.match(patchScript("x.js", renamed), /const\{base:z=globalThis\.__opencodeBasePath\}=p,r=a\$\(\(\)=>p\.children\),i=N\(\(\)=>Q_\(r\(\),z\|\|""\)\)/);
+  const single = ROUTER.replace("t.base||``", "t.base||''");
+  assert.match(patchScript("x.js", single), /ut\(r\(\),n\|\|''\)\)/);
 });
 
 test("a script without the router stays as it is, the code twice stops with file and text", () => {
-  assert.equal(patchScript("/assets/abap-BdImnpbu.js", "export default 1"), "export default 1");
-  assert.throws(() => patchScript("/assets/index.js", ROUTER + ROUTER),
-    (error) => error instanceof PatchError && /\/assets\/index.js carries the router factory of Solid Router 2 times instead of once; upstream changed this code/.test(error.message));
+  assert.equal(patchScript("/_assets/abap-BdImnpbu.js", "export default 1"), "export default 1");
+  assert.throws(() => patchScript("/_assets/index.js", ROUTER + ROUTER),
+    (error) => error instanceof PatchError && /\/_assets\/index.js carries the router factory of Solid Router 2 times instead of once; upstream changed this code/.test(error.message));
 });
 
 test("the build check passes on the interface of OpenCode", () => {
-  const html = fixture("index.html");
-  assert.deepEqual(moduleScripts(html), ["/assets/index-BVEDUzgq.js"]);
-  assert.deepEqual(stylesheets(html), ["/assets/index-DLiUNAg_.css"]);
+  assert.deepEqual(moduleScripts(PAGE), [BUNDLE]);
+  assert.equal(STYLESHEETS.length, 17);
+  assert.ok(STYLESHEETS.includes("/_assets/index-f1dDlslT.css"));
   assert.deepEqual(verifyInterface({
-    "/": html,
-    "/assets/index-BVEDUzgq.js": `import("./abap-BdImnpbu.js");${ROUTER}`,
-    "/assets/index-DLiUNAg_.css": "@font-face{src:url(/assets/Inter.ttf)}",
+    ...files(PAGE, `import("./abap-BdImnpbu.js");${ROUTER}`),
+    "/_assets/index-f1dDlslT.css": "@font-face{src:url(/_assets/KaTeX_AMS-Regular-BQhdFMY1.woff2)}",
   }), []);
 });
 
-test("the build check stops when upstream changed the router, the page or the stylesheet", () => {
-  const html = fixture("index.html");
-  const changed = ROUTER.replace('t.base||""', 't.base??""');
-  assert.match(verifyInterface({ "/": html, "/assets/index-BVEDUzgq.js": changed, "/assets/index-DLiUNAg_.css": "" }).join("\n"),
-    /the module scripts \/assets\/index-BVEDUzgq.js carry the router factory of Solid Router 0 times instead of once/);
-  assert.match(verifyInterface({ "/": html.replace("<head>", ""), "/assets/index-BVEDUzgq.js": ROUTER, "/assets/index-DLiUNAg_.css": "" }).join("\n"),
+test("the build check stops when upstream changed the router or the page", () => {
+  const changed = ROUTER.replace("t.base||``", "t.base??``");
+  assert.match(verifyInterface(files(PAGE, changed)).join("\n"),
+    /the module scripts \/_assets\/index-mjZ1NlsZ.js carry the router factory of Solid Router 0 times instead of once/);
+  assert.match(verifyInterface(files(PAGE.replace("<head>", ""), ROUTER)).join("\n"),
     /the page \/ has no single <head>/);
-  assert.match(verifyInterface({ "/": html.replace("<title>", '<img srcset="/x.png 1x"><title>'), "/assets/index-BVEDUzgq.js": ROUTER, "/assets/index-DLiUNAg_.css": "" }).join("\n"),
+  assert.match(verifyInterface(files(PAGE.replace("<title data-sm>", '<img srcset="/x.png 1x"><title data-sm>'), ROUTER)).join("\n"),
     /the page \/ keeps root-absolute URLs below a base path: srcset="\/x.png 1x/);
-  assert.deepEqual(verifyInterface({ "/": html.replace("<title>", '<img src = "/x.png"><title>'), "/assets/index-BVEDUzgq.js": ROUTER, "/assets/index-DLiUNAg_.css": "" }), []);
+  assert.deepEqual(verifyInterface(files(PAGE.replace("<title data-sm>", '<img src = "/x.png"><title data-sm>'), ROUTER)), []);
   assert.deepEqual(verifyInterface({}), ["the page / is missing"]);
   assert.match(verifyInterface({ "/": "<html><head></head></html>" }).join("\n"), /the page \/ loads no module script/);
 });

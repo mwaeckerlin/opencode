@@ -27,4 +27,9 @@ jobs:
       contents: read
     with:
       free-disk: true
+      # one job per range of test groups and architecture beside the build, on
+      # the pushed images (E2E_IMAGE); `npm test` runs the same groups in one
+      # run. TESTS.md names the measured duration of each range and the
+      # estimate of each job.
+      test-jobs: '["npm run test:contracts", "npm run test:e2e:image", "npm run test:oidc-reverse-proxy:image", "npm run test:oidc-traefik:image"]'
     secrets: inherit

@@ -154,6 +154,8 @@ if [[ "$1" == build || ( "$1" == compose && " $* " == *" build "* ) ]]; then
         done
         [[ "${FAKE_BUILD:-}" == hang ]] && sleep 60
     fi
+    # slow: a build of compose that takes longer than the job budget leaves
+    [[ "${FAKE_BUILD:-}" == slow ]] && exec sleep 30
     exit 0
 fi
 if [[ "$1" == compose && " $* " == *" down "* ]]; then
@@ -194,8 +196,9 @@ if [[ "$1" == inspect && " $* " == *" --format {{.Image}} "* ]]; then
     echo "sha256:$(printf '%064d' 3)"
     exit 0
 fi
+# FAKE_HEALTH=starting: a container that does not get healthy
 if [[ "$1" == inspect ]]; then
-    echo healthy
+    echo "${FAKE_HEALTH:-healthy}"
     exit 0
 fi
 # tests/run-e2e.sh: the picture of the alert session out of the browser container
@@ -211,7 +214,7 @@ if [[ "$1" == compose && " $* " == *" exec -T dind docker "* ]]; then
     elif [[ " $* " == *" ps "* ]]; then
         echo "c0ffee"
     elif [[ " $* " == *" run "* ]]; then
-        echo '{"healthy":true}'
+        echo '{"version":"2.5.1"}'
     fi
     exit 0
 fi
@@ -225,12 +228,16 @@ elif [[ "$1" == compose && " $* " == *" logs "* ]]; then
     echo "opencode: alerts on /opencode/alert go to the session s1 «Alerts»"
     echo "opencode: alerts on port 4097/alert go to the session s1 «Alerts»"
     echo "opencode: waiting for OPENCODE_LISTEN_HOST late-peer for at most 300 seconds (OPENCODE_LISTEN_TIMEOUT)"
+    echo "Error redeeming code during OAuth2 callback: email not verified: email in id_token (developer@e2e.example) isn't verified"
 elif [[ "$1" == compose && " $* " == *" exec -T alert-sender curl "* && "$*" == *"/api/health"* ]]; then
     printf '{"database": "ok"}\n200\n'
 elif [[ "$1" == compose && " $* " == *" exec -T client curl "* ]]; then
     if [[ "$*" == *"%{redirect_url}"* ]]; then
         [[ "${FAKE_OIDC:-}" == red ]] && echo "200 " && exit 0
-        echo "302 http://auth.example.com/application/o/authorize?client_id=opencode&response_type=code&code_challenge_method=S256"
+        # never: a front end whose sign-in never gets ready
+        [[ "${FAKE_OIDC:-}" == never ]] && echo "502 " && exit 0
+        # what the oauth2-proxy and the outpost send, in one address
+        echo "302 http://authentik:9000/application/o/authorize/?client_id=opencode&response_type=code&code_challenge_method=S256&redirect_uri=http%3A%2F%2Ftraefik.example.com%3A8080%2Foutpost.goauthentik.io%2Fcallback"
     elif [[ " $* " == *" -D - "* ]]; then
         printf 'HTTP/1.1 401 Unauthorized\nWWW-Authenticate: Bearer realm="opencode-alerts"\n'
     elif [[ "$*" == *"Authorization: Bearer "* ]]; then
@@ -238,14 +245,19 @@ elif [[ "$1" == compose && " $* " == *" exec -T client curl "* ]]; then
     else
         echo 302
     fi
-elif [[ "$1" == exec && " $* " == *" -X POST "* && " $* " == *"localhost:4096/session "* ]]; then
-    echo '{"id":"s2"}'
-elif [[ "$1" == exec && " $* " == *"localhost:4096/session "* ]]; then
-    echo '[{"id":"s1","title":"Alerts","parentID":null,"time":{"updated":1}}]'
+elif [[ "$1" == exec && " $* " == *" -X POST "* && " $* " == *"localhost:4096/api/session "* ]]; then
+    echo '{"data":{"id":"s2"}}'
+elif [[ "$1" == exec && "$*" == *"localhost:4096/api/session?"* ]]; then
+    echo '{"data":[{"id":"s1","title":"Alerts","parentID":null,"time":{"updated":1}}],"cursor":{}}'
 elif [[ "$1" == exec ]]; then
-    # every session carries this text; FAKE_SESSION_TEXT replaces it
+    # every session carries this text in its inbox, and a run that ended;
+    # FAKE_SESSION_TEXT replaces the text
     text="${FAKE_SESSION_TEXT:-alertname = T2 Sign in again: http://proxy:8080/litellm/mysubs - firing: SubscriptionModelFailing-e2e: mysubs/test-model fails its requests GrafanaSubscriptionCheck-e2e The subscription model mysubs/test-model failed: }"
-    echo "[{\"info\":{\"role\":\"user\"},\"parts\":[{\"type\":\"text\",\"text\":\"${text}\"}]}]"
+    if [[ "$*" == *"/inbox"* ]]; then
+        echo "{\"data\":[{\"type\":\"user\",\"payload\":{\"text\":\"${text}\"}}]}"
+    else
+        echo '{"data":[{"type":"user","text":"Say hello"},{"type":"idle","outcome":"succeeded"}],"cursor":{}}'
+    fi
 fi
 exit 0
 FAKE
@@ -254,9 +266,15 @@ export PATH="${WORK}/bin:${PATH}"
 export FAKE_DOCKER_LOG="${WORK}/docker.log"
 export FAKE_OWNER="${OWNER}"
 export E2E_LOCK_DIR="${WORK}/locks"
-unset FAKE_PS FAKE_DOWN FAKE_BUILD FAKE_RM FAKE_LS FAKE_RUN_STATUS FAKE_OIDC FAKE_CHECK_LEFTOVER FAKE_CONTAINER_RM FAKE_VOLUMES FAKE_NETWORKS FAKE_COMPOSE_FAILS FAKE_DELEGATION FAKE_VIA FAKE_SESSION_TEXT FAKE_CP FAKE_APP FAKE_INSPECT
+# E2E_IMAGE of the range of the pipeline that runs this group as well
+unset E2E_IMAGE
+unset OPENCODE_E2E_JOB_SECONDS OPENCODE_TEST_DEADLINE FAKE_HEALTH FAKE_PS FAKE_DOWN FAKE_BUILD FAKE_RM FAKE_LS FAKE_RUN_STATUS FAKE_OIDC FAKE_CHECK_LEFTOVER FAKE_CONTAINER_RM FAKE_VOLUMES FAKE_NETWORKS FAKE_COMPOSE_FAILS FAKE_DELEGATION FAKE_VIA FAKE_SESSION_TEXT FAKE_CP FAKE_APP FAKE_INSPECT
 # the picture of the alert session that a green browser suite of tests/run-e2e.sh copies out
 export SCREENSHOT_DIR="${WORK}/screenshots"
+# the newest release of Authentik, as the GitHub API names it, for
+# tests/run-oidc-e2e.sh
+echo '{"tag_name": "version/2099.1.0"}' > "${WORK}/authentik-release.json"
+export AUTHENTIK_RELEASES_URL="file://${WORK}/authentik-release.json"
 
 # a command of the fake log that changes a stack
 _changed() { grep -q -E '^compose .* (down|up|run|build|create|rm|kill|start|restart|exec)( |$)' "${FAKE_DOCKER_LOG}"; }
@@ -282,6 +300,65 @@ if [[ $? -eq 0 ]] && grep -q "^compose -f x.yml down --volumes --remove-orphans 
     _pass "own_stack_is_removed_under_the_project_of_the_checkout"
 else
     _fail "own_stack_is_removed_under_the_project_of_the_checkout" "${OUTPUT}; $(_log)"
+fi
+
+# once the job budget is spent, a docker call of a runner ends with 124 and does
+# not run, while a call of a removal still runs
+: > "${FAKE_DOCKER_LOG}"
+OUTPUT=$(bash -c 'source "$1/tests/stack.sh"; JOB_SECONDS=1; JOB_UNTIL=1; SECONDS=5; docker ps --quiet; echo "spent $?"; REMOVAL_UNTIL=20; docker image ls --quiet; echo "removal $?"' _ "${ROOT}" 2>&1)
+if [[ "${OUTPUT}" == *"spent 124"* && "${OUTPUT}" == *"removal 0"* && "${OUTPUT}" == *"OPENCODE_E2E_JOB_SECONDS=1 is spent"* ]] \
+    && ! grep -q '^ps ' "${FAKE_DOCKER_LOG}" && grep -q '^image ls ' "${FAKE_DOCKER_LOG}"; then
+    _pass "docker_call_after_the_job_budget_does_not_run_and_the_removal_does"
+else
+    _fail "docker_call_after_the_job_budget_does_not_run_and_the_removal_does" "${OUTPUT}; $(_log)"
+fi
+# OPENCODE_TEST_DEADLINE bounds the docker calls of a runner without a job
+# budget, such as the image contracts: past it a call ends with 124 and does not
+# run; a value that is no time stops the runner with 2
+: > "${FAKE_DOCKER_LOG}"
+OUTPUT=$(OPENCODE_TEST_DEADLINE=$(($(date +%s) - 5)) bash -c 'source "$1/tests/stack.sh"; docker ps --quiet; echo "spent $?"' _ "${ROOT}" 2>&1)
+if [[ "${OUTPUT}" == *"spent 124"* && "${OUTPUT}" == *"the job budget OPENCODE_TEST_DEADLINE="*" is spent"* ]] && ! grep -q '^ps ' "${FAKE_DOCKER_LOG}"; then
+    _pass "docker_call_after_the_test_deadline_does_not_run"
+else
+    _fail "docker_call_after_the_test_deadline_does_not_run" "${OUTPUT}; $(_log)"
+fi
+OUTPUT=$(OPENCODE_TEST_DEADLINE=yesterday bash -c 'source "$1/tests/stack.sh"; docker ps --quiet' _ "${ROOT}" 2>&1)
+STATUS=$?
+if [[ ${STATUS} -eq 2 && "${OUTPUT}" == *"OPENCODE_TEST_DEADLINE «yesterday» is no time in seconds since 1970"* ]] && ! grep -q '^ps ' "${FAKE_DOCKER_LOG}"; then
+    _pass "test_deadline_that_is_no_time_starts_nothing"
+else
+    _fail "test_deadline_that_is_no_time_starts_nothing" "exit ${STATUS}: ${OUTPUT}; $(_log)"
+fi
+# before OPENCODE_TEST_DEADLINE a call runs, under timeout: the fake hangs 10 s,
+# the deadline is 5 s away, so a late start on a loaded machine still leaves
+# time for the call, and timeout ends the call with 124
+: > "${FAKE_DOCKER_LOG}"
+mkdir -p "${WORK}/deadline"
+OUTPUT=$(FAKE_HANG=ps FAKE_HANG_SECONDS=10 FAKE_SLOW_CLEANUP="${WORK}/deadline" OPENCODE_TEST_DEADLINE=$(($(date +%s) + 5)) \
+    bash -c 'source "$1/tests/stack.sh"; docker ps --quiet; echo "ended $?"' _ "${ROOT}" 2>&1)
+if [[ "${OUTPUT}" == *"ended 124"* ]] && grep -q '^ps --quiet ' "${FAKE_DOCKER_LOG}"; then
+    _pass "docker_call_before_the_test_deadline_runs_and_ends_at_it"
+else
+    _fail "docker_call_before_the_test_deadline_runs_and_ends_at_it" "${OUTPUT}; $(_log)"
+fi
+# a call of a removal whose time is over does not run, and neither does one
+# after the end of the removals of OPENCODE_TEST_DEADLINE, which every runner of
+# the range shares, although its own removal started just now
+: > "${FAKE_DOCKER_LOG}"
+OUTPUT=$(bash -c 'source "$1/tests/stack.sh"; SECONDS=5; REMOVAL_UNTIL=5; docker image ls --quiet; echo "over $?"' _ "${ROOT}" 2>&1)
+if [[ "${OUTPUT}" == *"over 124"* && "${OUTPUT}" == *"the removal time is over, so the call docker image ls --quiet does not run"* ]] \
+    && ! grep -q '^image ls ' "${FAKE_DOCKER_LOG}"; then
+    _pass "docker_call_after_the_removal_time_does_not_run"
+else
+    _fail "docker_call_after_the_removal_time_does_not_run" "${OUTPUT}; $(_log)"
+fi
+: > "${FAKE_DOCKER_LOG}"
+OUTPUT=$(OPENCODE_E2E_REMOVAL_SECONDS=60 OPENCODE_TEST_DEADLINE=$(($(date +%s) - 65)) \
+    bash -c 'source "$1/tests/stack.sh"; REMOVAL_UNTIL=$((SECONDS + 60)); docker image ls --quiet; echo "over $?"' _ "${ROOT}" 2>&1)
+if [[ "${OUTPUT}" == *"over 124"* && "${OUTPUT}" == *"the removal time is over"* ]] && ! grep -q '^image ls ' "${FAKE_DOCKER_LOG}"; then
+    _pass "removal_after_the_end_of_the_removals_of_the_test_deadline_does_not_run"
+else
+    _fail "removal_after_the_end_of_the_removals_of_the_test_deadline_does_not_run" "${OUTPUT}; $(_log)"
 fi
 
 # every runner keeps a stack it cannot list, or one with a container of another owner or of none
@@ -327,14 +404,108 @@ fi
 SANDBOX_TAG="opencode-e2e-oidc:sandbox-${OWNER}"
 GATEWAY_TAG="opencode-e2e-oidc:gateway-${OWNER}"
 _runner run-oidc-e2e.sh
-if [[ ${STATUS} -eq 0 && $(_downs) -eq 2 ]] \
-    && grep -q -E "^compose -f docker-compose.yml build opencode-gateway opencode-root \[project=opencode-e2e-oidc-${OWNER}\]" "${FAKE_DOCKER_LOG}" \
+if [[ ${STATUS} -eq 0 && $(_downs) -eq 2 && "${OUTPUT}" == *"Authentik 2099.1.0"* ]] \
+    && grep -q -E "^compose -f docker-compose.yml build opencode-gateway opencode-root authentik traefik browser \[project=opencode-e2e-oidc-${OWNER}\]" "${FAKE_DOCKER_LOG}" \
     && grep -q -F "image ls --quiet --filter reference=${SANDBOX_TAG} " "${FAKE_DOCKER_LOG}" \
-    && grep -q -F "image rm ${SANDBOX_TAG} " "${FAKE_DOCKER_LOG}" && grep -q -F "image rm ${GATEWAY_TAG} " "${FAKE_DOCKER_LOG}"; then
+    && grep -q -F "image rm ${SANDBOX_TAG} " "${FAKE_DOCKER_LOG}" && grep -q -F "image rm ${GATEWAY_TAG} " "${FAKE_DOCKER_LOG}" \
+    && grep -q -F "image rm opencode-e2e-oidc:authentik-${OWNER} " "${FAKE_DOCKER_LOG}" && grep -q -F "image rm opencode-e2e-oidc:proxy-${OWNER} " "${FAKE_DOCKER_LOG}" \
+    && grep -q -F "image rm opencode-e2e-oidc:browser-${OWNER} " "${FAKE_DOCKER_LOG}"; then
     _pass "run-oidc-e2e_green_run_removes_its_stack_and_its_images"
 else
     _fail "run-oidc-e2e_green_run_removes_its_stack_and_its_images" "exit ${STATUS}: $(tail -c 500 <<< "${OUTPUT}"); $(_log)"
 fi
+
+# without the newest release of Authentik the OIDC run stops before it touches
+# a stack, and names the address it read
+AUTHENTIK_RELEASES_URL="file://${WORK}/no-such-release.json" _runner run-oidc-e2e.sh
+if [[ ${STATUS} -ne 0 && "${OUTPUT}" == *"newest release of Authentik at file://${WORK}/no-such-release.json"* && ! -s "${FAKE_DOCKER_LOG}" ]]; then
+    _pass "run-oidc-e2e_stops_without_the_newest_release_of_Authentik"
+else
+    _fail "run-oidc-e2e_stops_without_the_newest_release_of_Authentik" "exit ${STATUS}: $(tail -c 300 <<< "${OUTPUT}"); $(_log)"
+fi
+# an address of the release that is neither https nor a file stops the run
+# before any request, so GITHUB_TOKEN never travels without TLS
+AUTHENTIK_RELEASES_URL="http://127.0.0.1:9/releases/latest" GITHUB_TOKEN=probe _runner run-oidc-e2e.sh
+if [[ ${STATUS} -ne 0 && "${OUTPUT}" == *"AUTHENTIK_RELEASES_URL http://127.0.0.1:9/releases/latest is no https address and no file"* && ! -s "${FAKE_DOCKER_LOG}" ]]; then
+    _pass "run-oidc-e2e_refuses_a_release_address_without_https"
+else
+    _fail "run-oidc-e2e_refuses_a_release_address_without_https" "exit ${STATUS}: $(tail -c 300 <<< "${OUTPUT}"); $(_log)"
+fi
+
+# the job budget of OPENCODE_E2E_JOB_SECONDS counts from the start of a runner:
+# with five seconds left for the waits, which a slow fake docker call on a
+# loaded machine does not use up before the start of the stack, front ends that
+# never send a browser to Authentik fail the run within seconds and name the
+# readiness check, and a stack that does not get healthy fails the E2E run the
+# same way; a budget no longer than the reserve of the runner stops it before
+# it calls docker
+for runner in run-oidc-e2e.sh:300:FAKE_OIDC=never:sign_in_ready_within_the_job_budget \
+        run-e2e.sh:300:FAKE_HEALTH=starting:hindsight_healthy; do
+    IFS=: read -r script reserve setting check <<< "${runner}"
+    name="${script%.sh}"
+    : > "${FAKE_DOCKER_LOG}"
+    BEGIN=${SECONDS}
+    OUTPUT=$(env OPENCODE_E2E_JOB_SECONDS=$((reserve + 5)) "${setting}" timeout "${LIMIT}" bash "${ROOT}/tests/${script}" 2>&1)
+    STATUS=$?
+    TOOK=$((SECONDS - BEGIN))
+    if [[ ${STATUS} -eq 1 && ${TOOK} -lt 30 && "${OUTPUT}" == *"FAIL  ${check}: "* ]] && grep -q -E '^compose .* up -d ' "${FAKE_DOCKER_LOG}"; then
+        _pass "${name}_ends_within_its_job_budget_and_names_${check}"
+    else
+        _fail "${name}_ends_within_its_job_budget_and_names_${check}" "exit ${STATUS} after ${TOOK}s: $(tail -c 400 <<< "${OUTPUT}")"
+    fi
+    OPENCODE_E2E_JOB_SECONDS="${reserve}" _runner "${script}"
+    if [[ ${STATUS} -eq 2 && "${OUTPUT}" == *"OPENCODE_E2E_JOB_SECONDS «${reserve}» is no number of seconds above ${reserve}"* && ! -s "${FAKE_DOCKER_LOG}" ]]; then
+        _pass "${name}_job_budget_of_its_reserve_starts_nothing"
+    else
+        _fail "${name}_job_budget_of_its_reserve_starts_nothing" "exit ${STATUS}: $(tail -c 300 <<< "${OUTPUT}"); $(_log)"
+    fi
+done
+# one front end per run, as one pipeline job runs it: the run builds, starts
+# and checks that front end alone; any other name stops it before docker
+COMMON="opencode-gateway opencode-root opencode-below authentik-db authentik authentik-worker client browser"
+for entry in "reverse-proxy|authentik browser|${COMMON} reverse-proxy oauth2-proxy oauth2-proxy-unverified|-k not forward_auth|yes" \
+        "traefik|authentik traefik browser|${COMMON} traefik|-k forward_auth|no"; do
+    IFS='|' read -r front builds services selection unverified <<< "${entry}"
+    _runner run-oidc-e2e.sh "${front}"
+    checked=no
+    [[ "${OUTPUT}" == *"PASS  sign_in_without_unverified_email_allowed_refused_for_the_email"* ]] && checked=yes
+    if [[ ${STATUS} -eq 0 && "${checked}" == "${unverified}" ]] \
+        && grep -q -F "compose -f docker-compose.yml build opencode-gateway opencode-root ${builds} [project=" "${FAKE_DOCKER_LOG}" \
+        && grep -q -F "compose -f docker-compose.yml up -d ${services} [project=" "${FAKE_DOCKER_LOG}" \
+        && grep -q -E "TEST_LIMIT_SECONDS=155 -e FRONT_ENDS=${front} browser timeout -s INT -k 5 [0-9]+ /opt/venv/bin/pytest " "${FAKE_DOCKER_LOG}" \
+        && grep -q -F " ${selection} [project=" "${FAKE_DOCKER_LOG}"; then
+        _pass "run-oidc-e2e_${front}_starts_and_checks_its_front_end_alone"
+    else
+        _fail "run-oidc-e2e_${front}_starts_and_checks_its_front_end_alone" "exit ${STATUS}, unverified check ${checked}: $(tail -c 300 <<< "${OUTPUT}"); $(_log)"
+    fi
+done
+_runner run-oidc-e2e.sh nginx
+if [[ ${STATUS} -eq 2 && "${OUTPUT}" == *"usage: tests/run-oidc-e2e.sh [reverse-proxy|traefik]"* && ! -s "${FAKE_DOCKER_LOG}" ]]; then
+    _pass "run-oidc-e2e_refuses_an_unknown_front_end"
+else
+    _fail "run-oidc-e2e_refuses_an_unknown_front_end" "exit ${STATUS}: $(tail -c 300 <<< "${OUTPUT}"); $(_log)"
+fi
+# a removal bound that is no number of seconds from 1 stops a runner before docker
+OPENCODE_E2E_REMOVAL_SECONDS=0 _runner run-oidc-e2e.sh
+if [[ ${STATUS} -eq 2 && "${OUTPUT}" == *"OPENCODE_E2E_REMOVAL_SECONDS «0» is no number of seconds from 1"* && ! -s "${FAKE_DOCKER_LOG}" ]]; then
+    _pass "run-oidc-e2e_removal_seconds_of_0_starts_nothing"
+else
+    _fail "run-oidc-e2e_removal_seconds_of_0_starts_nothing" "exit ${STATUS}: $(tail -c 300 <<< "${OUTPUT}"); $(_log)"
+fi
+
+# the builds count in the job budget: a build of compose that takes 30 s, with
+# five seconds left for the waits, fails the run, names the build, and the
+# stack does not start
+for runner in "run-oidc-e2e.sh:300:the build of the stack" "run-e2e.sh:300:the build of the images under test"; do
+    IFS=: read -r script reserve what <<< "${runner}"
+    name="${script%.sh}"
+    OPENCODE_E2E_JOB_SECONDS=$((reserve + 5)) FAKE_BUILD=slow _runner "${script}"
+    if [[ ${STATUS} -eq 1 && "${OUTPUT}" == *"FAIL  ${what} did not end within"* ]] && ! grep -q -E '^compose .* up ' "${FAKE_DOCKER_LOG}"; then
+        _pass "${name}_ends_a_build_that_outlasts_its_job_budget"
+    else
+        _fail "${name}_ends_a_build_that_outlasts_its_job_budget" "exit ${STATUS}: $(tail -c 400 <<< "${OUTPUT}"); $(_log)"
+    fi
+done
 
 # a removal that fails at the end fails the green run
 FAKE_DOWN=second _runner run-oidc-e2e.sh
@@ -391,6 +562,23 @@ if [[ ${STATUS} -eq 1 && $(_downs) -eq 0 ]] && grep -q '^ps -a ' "${FAKE_DOCKER_
 else
     _fail "run-e2e_reuse_starts_from_the_own_stack" "exit ${STATUS}: $(tail -c 300 <<< "${OUTPUT}"); $(_log)"
 fi
+# with E2E_IMAGE the end-to-end run and the OIDC run test the images built
+# already, as the pipeline pulls them: they take the tags of the stack, the run
+# builds the helper images alone, and it removes the tags of the stack, never
+# the images of E2E_IMAGE
+for runner in run-e2e.sh run-oidc-e2e.sh; do
+    stack="opencode-e2e"
+    [[ "${runner}" == run-oidc-e2e.sh ]] && stack="opencode-e2e-oidc"
+    FAKE_BUILD=fail E2E_IMAGE=probe/opencode _runner "${runner}"
+    if [[ ${STATUS} -eq 1 ]] && grep -q -F "tag probe/opencode:sandbox ${stack}:sandbox-${OWNER} " "${FAKE_DOCKER_LOG}" \
+        && grep -q -F "tag probe/opencode:gateway ${stack}:gateway-${OWNER} " "${FAKE_DOCKER_LOG}" \
+        && grep -q -E '^compose .* build ' "${FAKE_DOCKER_LOG}" && ! grep -q -E '^compose .* build .*(opencode-gateway|opencode-sandbox|opencode-root)' "${FAKE_DOCKER_LOG}" \
+        && ! grep -q -F "image rm probe/opencode" "${FAKE_DOCKER_LOG}"; then
+        _pass "${runner%.sh}_with_E2E_IMAGE_tests_the_images_as_they_are"
+    else
+        _fail "${runner%.sh}_with_E2E_IMAGE_tests_the_images_as_they_are" "exit ${STATUS}: $(tail -c 300 <<< "${OUTPUT}"); $(_log)"
+    fi
+done
 
 # the Swarm run, green with the fake daemon: it builds the sandbox under the tag
 # of the stack, hands that tag to the daemon of the stack, and removes the stack
@@ -469,6 +657,16 @@ if [[ ${STATUS} -eq 0 ]] && grep -q -F "build --quiet --file Dockerfile.gateway 
 else
     _fail "image_contract_checks_and_removes_a_private_build" "exit ${STATUS}: $(tail -c 300 <<< "${OUTPUT}"); $(_log)"
 fi
+# with E2E_IMAGE the contract checks the image built already, as it is: it tags
+# <E2E_IMAGE>:gateway, builds nothing, and removes the tag of the stack alone
+E2E_IMAGE=probe/opencode _images
+if [[ ${STATUS} -eq 0 ]] && grep -q -F "tag probe/opencode:gateway ${IMAGE_TAG} " "${FAKE_DOCKER_LOG}" \
+    && ! grep -q -E '^build ' "${FAKE_DOCKER_LOG}" && grep -q -F "image rm ${IMAGE_TAG} " "${FAKE_DOCKER_LOG}" \
+    && grep -q -E "^run --rm --pull=never .* ${IMAGE_TAG} " "${FAKE_DOCKER_LOG}" && ! grep -q -F "image rm probe/opencode" "${FAKE_DOCKER_LOG}"; then
+    _pass "image_contract_checks_the_image_of_E2E_IMAGE_as_it_is"
+else
+    _fail "image_contract_checks_the_image_of_E2E_IMAGE_as_it_is" "exit ${STATUS}: $(tail -c 300 <<< "${OUTPUT}"); $(_log)"
+fi
 FAKE_RUN_STATUS=0 _images
 if [[ ${STATUS} -eq 1 ]] && grep -q -F "image rm ${IMAGE_TAG} " "${FAKE_DOCKER_LOG}"; then
     _pass "image_contract_keeps_its_red_status_and_removes_the_build"
@@ -492,6 +690,14 @@ if [[ ${STATUS} -ne 0 ]] && ! grep -q '^run ' "${FAKE_DOCKER_LOG}"; then
     _pass "image_contract_checks_nothing_after_a_failed_build"
 else
     _fail "image_contract_checks_nothing_after_a_failed_build" "exit ${STATUS}: $(tail -c 300 <<< "${OUTPUT}"); $(_log)"
+fi
+# past OPENCODE_TEST_DEADLINE the check does not start: no docker call, no
+# removal of its own
+OPENCODE_TEST_DEADLINE=$(($(date +%s) - 5)) _images
+if [[ ${STATUS} -eq 124 && "${OUTPUT}" == *"has passed, so the check image-contract does not start"* && ! -s "${FAKE_DOCKER_LOG}" ]]; then
+    _pass "image_check_after_the_test_deadline_does_not_start"
+else
+    _fail "image_check_after_the_test_deadline_does_not_start" "exit ${STATUS}: $(tail -c 300 <<< "${OUTPUT}"); $(_log)"
 fi
 if ! grep -q -E '"test:image":.*(mwaeckerlin/opencode|npm run build)' "${ROOT}/package.json"; then
     _pass "test_image_builds_no_product_tag"
@@ -663,8 +869,10 @@ for entry in "6:0" "7:0" "28:0" "0:1" "22:1" "125:2" "126:2" "127:2" "35:2"; do
         _fail "unreachable_from_reads_curl_or_docker_status_${code}_as_${expected}" "returned ${RESULT}: ${OUTPUT}"
     fi
 done
-for entry in "text_found|0|FAKE_MESSAGES=[{\"parts\":[{\"type\":\"text\",\"text\":\"alertname = T2\"}]}]" \
-        "text_absent|1|FAKE_MESSAGES=[{\"parts\":[{\"type\":\"text\",\"text\":\"other\"}]}]" \
+for entry in "text_found|0|FAKE_MESSAGES={\"data\":[{\"type\":\"user\",\"text\":\"alertname = T2\"}]}" \
+        "text_found_in_an_answer|0|FAKE_MESSAGES={\"data\":[{\"type\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"alertname = T2\"}]}]}" \
+        "text_found_in_the_inbox|0|FAKE_MESSAGES={\"data\":[{\"type\":\"user\",\"payload\":{\"text\":\"alertname = T2\"}}]}" \
+        "text_absent|1|FAKE_MESSAGES={\"data\":[{\"type\":\"user\",\"text\":\"other\"}]}" \
         "api_failed|2|FAKE_EXEC_API=22" "docker_failed|2|FAKE_EXEC_API=125" "answer_not_json|2|FAKE_MESSAGES=not-json"; do
     IFS='|' read -r name expected setting <<< "${entry}"
     OUTPUT=$(env "${setting}" PATH="${WORK}/measure-bin:${PATH}" AUTH=opencode:probe bash -c 'source "$1/tests/e2e-common.sh"; session_says c1 s1 "alertname = T2"' _ "${ROOT}" 2>&1)
@@ -836,7 +1044,7 @@ fi
 _runner run-e2e.sh
 RECORD="${SCREENSHOT_DIR}/opencode-login-link.json"
 if [[ "${OUTPUT}" == *"PASS  alert_session_picture_copied"* && -s "${SCREENSHOT_DIR}/opencode-login-link.png" ]] \
-    && grep -q -E "^compose .* exec -T -e ENGINES=chromium,firefox browser /opt/venv/bin/pytest .* test_alert_session\.py " "${FAKE_DOCKER_LOG}" \
+    && grep -q -E "^compose .* exec -T -e ENGINES=chromium,firefox -e TEST_LIMIT_SECONDS=170 browser timeout -s INT -k 5 [0-9]+ /opt/venv/bin/pytest .* test_alert_session\.py" "${FAKE_DOCKER_LOG}" \
     && grep -q -E "^cp $(printf '%064d' 0):/tmp/screenshots/opencode-login-link\.png " "${FAKE_DOCKER_LOG}" \
     && jq -e --arg test "$(sha256sum "${ROOT}/tests/e2e/browser/test_alert_session.py" | cut -d' ' -f1)" --arg commit "$(git -C "${ROOT}" rev-parse HEAD)" \
         --arg image "opencode-e2e:sandbox-${OWNER}" --arg id "sha256:$(printf '%064d' 3)" --arg app "$(printf '%064d' 2)" \
@@ -963,7 +1171,8 @@ _render() {
     # $1 compose file, $2 stack; prints the rendered configuration as JSON
     env -u COMPOSE_PROJECT_NAME bash -c 'source "$1/tests/stack.sh"; stack_use "$2"; shift 2; "$@"' _ "${ROOT}" "$2" \
         env PACTA_LOCK_HOLDER_MACHINE=probe-run OPENCODE_E2E_ALERT_TOKEN_SHA256=probe OPENCODE_E2E_MCP_GITHUB_TOKEN=probe OPENCODE_E2E_LOGIN_URL=http://probe/login \
-        OPENCODE_E2E_GRAFANA_PASSWORD=probe OPENCODE_E2E_SERVER_PASSWORD=probe \
+        OPENCODE_E2E_GRAFANA_PASSWORD=probe OPENCODE_E2E_SERVER_PASSWORD=probe OPENCODE_E2E_OIDC_CLIENT_SECRET=probe \
+        OPENCODE_E2E_OIDC_USER_PASSWORD=probe OPENCODE_E2E_OIDC_COOKIE_SECRET=probe OPENCODE_E2E_AUTHENTIK_SECRET_KEY=probe OPENCODE_E2E_AUTHENTIK_DB_PASSWORD=probe AUTHENTIK_VERSION=probe \
         "${REAL_DOCKER}" compose --env-file "${EMPTY_ENV}" -f "$1" config --format json
 }
 for entry in "${E2E_FILE}:opencode-e2e" "${OIDC_FILE}:opencode-e2e-oidc"; do

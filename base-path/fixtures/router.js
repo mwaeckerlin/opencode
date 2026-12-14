@@ -1,1 +1,1 @@
-const qfe=e=>t=>{const{base:n}=t,r=Yl(()=>t.children),i=E(()=>ej(r(),t.base||""));let s;const o=Hfe(e,i,()=>s,{base:n,singleFlight:t.singleFlight,transformUrl:t.transformUrl});return e.create&&e.create(o),f(QV.Provider,{value:o,
+tl=e=>t=>{let{base:n}=t,r=D(()=>t.children),i=N(()=>ut(r(),t.base||``)),a,o=Kn(e,i,()=>a,{base:n,singleFlight:t.singleFlight,transformUrl:t.transformUrl});return e.create&&e.create(o),S(Zt.Provider,{value:o,get children(){

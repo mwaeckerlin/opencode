@@ -24,18 +24,22 @@ def test_the_page_names_its_files_below_the_base_path():
     html = requests.get(APP, auth=AUTH, timeout=10).text
     assert f'<script src="{PREFIX}/opencode-base-path.js"></script>' in html
     assert html.index("opencode-base-path.js") < html.index('type="module"')
-    assert f'src="{PREFIX}/assets/' in html
-    assert f'href="{PREFIX}/favicon' in html
-    assert 'src="/assets/' not in html and 'href="/assets/' not in html
+    assert f'src="{PREFIX}/_assets/' in html
+    assert f'href="{PREFIX}/icons/prod/favicon' in html
+    assert 'src="/_assets/' not in html and 'href="/_assets/' not in html
 
 
 def test_nothing_outside_the_base_path_is_routed():
-    assert requests.get(PROXY_URL + "/global/health", auth=AUTH, timeout=10).status_code == 404
+    assert requests.get(PROXY_URL + "/api/info", auth=AUTH, timeout=10).status_code == 404
 
 
 def test_the_server_password_holds_below_the_base_path():
-    assert requests.get(APP, timeout=10).status_code == 401
-    assert requests.get(PROXY_URL + PREFIX + "/global/health", timeout=10).status_code == 401
+    html = requests.get(APP, auth=AUTH, timeout=10).text
+    bundle = html.split('type="module" crossorigin src="', 1)[1].split('"', 1)[0]
+    for address in (APP, PROXY_URL + bundle, PROXY_URL + PREFIX + "/site.webmanifest", PROXY_URL + PREFIX + "/api/info"):
+        answer = requests.get(address, timeout=10)
+        assert answer.status_code == 401, (address, answer.status_code)
+    assert requests.get(APP, auth=("opencode", "not-the-password"), timeout=10).status_code == 401
 
 
 def test_page_renders_and_every_request_stays_below_the_base_path(page: Page):
@@ -45,7 +49,7 @@ def test_page_renders_and_every_request_stays_below_the_base_path(page: Page):
     assert page.title() == "OpenCode"
     assert own(requested, PROXY_URL), "the page made no request to its own server"
     assert not outside(requested), f"requests left {PREFIX}: {outside(requested)}"
-    files = {url: answer for url, answer in responses.items() if below(url, PREFIX + "/assets")}
+    files = {url: answer for url, answer in responses.items() if below(url, PREFIX + "/_assets")}
     assert any(urlparse(url).path.endswith(".js") and status == 200 for url, (status, _) in files.items()), responses
     assert any(urlparse(url).path.endswith(".css") and status == 200 for url, (status, _) in files.items()), responses
     failed = {url: status for url, (status, _) in responses.items() if below(url) and status >= 400}
@@ -77,19 +81,20 @@ def test_document_names_no_url_outside_the_base_path(page: Page):
 
 
 def test_deep_link_serves_the_page_below_the_base_path():
-    deep = requests.get(APP + "L3dvcmtzcGFjZQ/session", auth=AUTH, timeout=10)
+    deep = requests.get(APP + "settings", auth=AUTH, timeout=10)
     assert deep.status_code == 200
-    assert f'src="{PREFIX}/assets/' in deep.text
+    assert f'src="{PREFIX}/_assets/' in deep.text
     assert f'<script src="{PREFIX}/opencode-base-path.js"></script>' in deep.text
 
 
 def test_stylesheet_and_manifest_name_their_files_below_the_base_path():
     html = requests.get(APP, auth=AUTH, timeout=10).text
-    stylesheet = html.split('rel="stylesheet"', 1)[1].split('href="', 1)[1].split('"', 1)[0]
+    # the stylesheet of the interface that names the fonts
+    stylesheet = next(part.split('"', 1)[0] for part in html.split('rel="stylesheet" crossorigin href="')[1:] if "/index-" in part.split('"', 1)[0])
     css = requests.get(PROXY_URL + stylesheet, auth=AUTH, timeout=10).text
-    assert f"url({PREFIX}/assets/" in css
-    assert "url(/assets/" not in css
-    manifest = requests.get(PROXY_URL + PREFIX + "/site.webmanifest", timeout=10).json()
+    assert f"url({PREFIX}/_assets/" in css
+    assert "url(/_assets/" not in css
+    manifest = requests.get(PROXY_URL + PREFIX + "/site.webmanifest", auth=AUTH, timeout=10).json()
     assert all(icon["src"].startswith("./") for icon in manifest["icons"]), manifest
     assert manifest["start_url"] == "./"
 
@@ -101,29 +106,30 @@ def test_fetch_xhr_and_event_source_of_root_absolute_api_stay_below_the_base_pat
     results = page.evaluate("""async () => {
         const xhr = await new Promise(resolve => {
             const request = new XMLHttpRequest()
-            request.open('GET', '/global/health')
-            request.onload = () => resolve(JSON.parse(request.responseText).healthy)
+            request.open('GET', '/api/info')
+            request.onload = () => resolve(typeof JSON.parse(request.responseText).version === 'string')
             request.send()
         })
         const source = await new Promise(resolve => {
-            const events = new EventSource('/global/event')
+            const events = new EventSource('/api/event')
             events.onopen = () => { events.close(); resolve(events.url) }
             events.onerror = () => { events.close(); resolve(events.url) }
         })
+        const version = (answer) => answer.json().then(info => typeof info.version === 'string')
         return [
-            (await fetch('/global/health').then(r => r.json())).healthy,
-            (await fetch(new Request('/global/health')).then(r => r.json())).healthy,
-            (await fetch(new URL('/global/health', location.origin)).then(r => r.json())).healthy,
-            (await fetch(location.origin + '/global/health').then(r => r.json())).healthy,
+            await fetch('/api/info').then(version),
+            await fetch(new Request('/api/info')).then(version),
+            await fetch(new URL('/api/info', location.origin)).then(version),
+            await fetch(location.origin + '/api/info').then(version),
             xhr,
             source,
         ]
     }""")
     assert results[:5] == [True] * 5, results
     assert below(results[5]), results[5]
-    health = [url for url in requested if urlparse(url).path.endswith("/global/health")]
-    assert health and all(below(url) for url in health), health
-    assert any(urlparse(url).path == PREFIX + "/global/event" for url in requested), requested
+    info = [url for url in requested if urlparse(url).path.endswith("/api/info")]
+    assert info and all(below(url) for url in info), info
+    assert any(urlparse(url).path == PREFIX + "/api/event" for url in requested), requested
 
 
 def test_websocket_of_the_page_opens_below_the_base_path(page: Page):
@@ -131,7 +137,7 @@ def test_websocket_of_the_page_opens_below_the_base_path(page: Page):
     page.goto(APP)
     settled(page, requested)
     url = page.evaluate("""() => new Promise(resolve => {
-        const socket = new WebSocket(location.origin.replace(/^http/, 'ws') + '/pty/e2e/connect')
+        const socket = new WebSocket(location.origin.replace(/^http/, 'ws') + '/api/pty/e2e/connect')
         socket.onopen = () => { socket.close(); resolve(socket.url) }
         socket.onerror = () => resolve(socket.url)
     })""")
@@ -153,11 +159,13 @@ def upgrade(path):
 
 
 def test_websocket_upgrade_reaches_opencode_only_below_the_base_path():
-    # OpenCode asks for its password; the proxy has no route outside the base path
-    answer = upgrade(PREFIX + "/pty/e2e/connect")
+    # OpenCode itself refuses the terminal without its password, with its own
+    # challenge, since the front process passes /api/ on unchanged; the proxy
+    # has no route outside the base path
+    answer = upgrade(PREFIX + "/api/pty/e2e/connect")
     assert answer.startswith("HTTP/1.1 401"), answer
     assert 'basic realm="secure area"' in answer.lower(), answer
-    assert upgrade("/pty/e2e/connect").startswith("HTTP/1.1 404")
+    assert upgrade("/api/pty/e2e/connect").startswith("HTTP/1.1 404")
 
 
 def test_links_history_and_windows_keep_the_base_path(page: Page):
@@ -166,30 +174,30 @@ def test_links_history_and_windows_keep_the_base_path(page: Page):
     settled(page, requested)
     results = page.evaluate("""() => {
         const link = document.createElement('a')
-        link.href = '/L3dvcmtzcGFjZQ/session'
+        link.href = '/settings'
         const attribute = document.createElement('a')
-        attribute.setAttribute('href', '/assets/x.png')
+        attribute.setAttribute('href', '/_assets/x.png')
         const image = new Image()
-        image.src = '/assets/x.svg'
-        const pushed = (history.pushState(null, '', '/L3dvcmtzcGFjZQ/session'), location.pathname)
+        image.src = '/_assets/x.svg'
+        const pushed = (history.pushState(null, '', '/settings'), location.pathname)
         history.replaceState(null, '', '/')
         return [link.href, attribute.getAttribute('href'), image.src, pushed, location.pathname]
     }""")
-    assert results == [APP + "L3dvcmtzcGFjZQ/session", PREFIX + "/assets/x.png", APP + "assets/x.svg",
-                       PREFIX + "/L3dvcmtzcGFjZQ/session", PREFIX + "/"], results
+    assert results == [APP + "settings", PREFIX + "/_assets/x.png", APP + "_assets/x.svg",
+                       PREFIX + "/settings", PREFIX + "/"], results
     with page.context.expect_page() as popup:
-        page.evaluate("window.open('/global/health')")
+        page.evaluate("window.open('/api/info')")
     popup.value.wait_for_load_state()
-    assert popup.value.url == APP + "global/health"
-    assert json.loads(popup.value.inner_text("body"))["healthy"] is True
+    assert popup.value.url == APP + "api/info"
+    assert isinstance(json.loads(popup.value.inner_text("body"))["version"], str)
 
 
 def test_document_navigation_to_a_root_absolute_address_stays_below_the_base_path(page: Page):
     requested, _ = record(page)
     page.goto(APP)
     settled(page, requested)
-    page.evaluate("location.href = '/global/health'")
-    page.wait_for_url(lambda url: urlparse(url).path == PREFIX + "/global/health", timeout=30000)
+    page.evaluate("location.href = '/api/info'")
+    page.wait_for_url(lambda url: urlparse(url).path == PREFIX + "/api/info", timeout=30000)
 
 
 def test_foreign_relative_and_prefixed_urls_stay_unchanged(page: Page):
@@ -200,10 +208,10 @@ def test_foreign_relative_and_prefixed_urls_stay_unchanged(page: Page):
         globalThis.__opencodeBasePath,
         globalThis.__opencodeRebase('https://opencode.ai/x'),
         globalThis.__opencodeRebase('//cdn.example.org/x.js'),
-        globalThis.__opencodeRebase('{PREFIX}/session'),
+        globalThis.__opencodeRebase('{PREFIX}/settings'),
         globalThis.__opencodeRebase('relative/path'),
         globalThis.__opencodeRebase('data:image/png;base64,AAAA'),
         globalThis.__opencodeRebase('#section'),
     ]""")
-    assert results == [PREFIX, "https://opencode.ai/x", "//cdn.example.org/x.js", f"{PREFIX}/session",
+    assert results == [PREFIX, "https://opencode.ai/x", "//cdn.example.org/x.js", f"{PREFIX}/settings",
                        "relative/path", "data:image/png;base64,AAAA", "#section"]

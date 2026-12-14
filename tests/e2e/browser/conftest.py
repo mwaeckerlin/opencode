@@ -8,6 +8,8 @@ import pytest
 import requests
 from playwright.sync_api import sync_playwright
 
+from time_limit import limit_fixture
+
 PROXY_URL = os.environ.get("PROXY_URL", "http://proxy:8080").rstrip("/")
 PREFIX = os.environ.get("PREFIX", "/opencode")
 ROOT_URL = os.environ.get("ROOT_URL", "http://opencode-sandbox:4096").rstrip("/")
@@ -23,18 +25,19 @@ ROOT_ABSOLUTE_URLS = """() => [...document.querySelectorAll('[src],[href],[actio
 
 
 def wait_for(url, timeout=300):
+    """The server information of OpenCode at the address names its version."""
     deadline = time.time() + timeout
     last = None
     while time.time() < deadline:
         try:
             response = requests.get(url, auth=AUTH, timeout=5)
-            if response.status_code == 200 and response.json().get("healthy") is True:
+            if response.status_code == 200 and isinstance(response.json().get("version"), str):
                 return
             last = f"status {response.status_code}: {response.text[:200]}"
         except (requests.RequestException, ValueError) as error:
             last = error
         time.sleep(2)
-    raise TimeoutError(f"{url} did not report healthy within {timeout}s: {last}")
+    raise TimeoutError(f"{url} named no version within {timeout}s: {last}")
 
 
 def below(url, prefix=PREFIX):
@@ -76,6 +79,17 @@ def settled(page, requested, timeout=60):
             return samples[0][0]
         page.wait_for_timeout(500)
     raise TimeoutError(f"the page did not settle within {timeout}s: {samples}")
+
+
+def open_session(page, url, title, requested):
+    """Opens the session with the title the way a user does: the start page of
+    the interface at the address lists the sessions, and a click on the title
+    opens its view."""
+    page.goto(url)
+    settled(page, requested)
+    page.locator("#root").get_by_text(title, exact=True).first.click()
+    page.wait_for_url(lambda address: "/session/" in urlparse(address).path, timeout=60000)
+    return settled(page, requested)
 
 
 # the engines every test that opens a page runs in; ENGINES of the browser
@@ -120,5 +134,9 @@ def page(context):
 
 @pytest.fixture(scope="session", autouse=True)
 def services_ready():
-    wait_for(PROXY_URL + PREFIX + "/global/health")
-    wait_for(ROOT_URL + "/global/health")
+    wait_for(PROXY_URL + PREFIX + "/api/info")
+    wait_for(ROOT_URL + "/api/info")
+
+
+# TEST_LIMIT_SECONDS (time_limit.py): tests/run-e2e.sh sets it to 170 s
+within_the_test_limit = limit_fixture(170)

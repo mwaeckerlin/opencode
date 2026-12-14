@@ -1,5 +1,5 @@
 // Unit tests of base-path/configuration.mjs: the settings and the helpers the
-// front process uses, against the page and the web manifest OpenCode 1.19.4
+// front process uses, against the page and the web manifest OpenCode 2.5.1
 // serves and the default webhook payload of the Grafana documentation
 // (fixtures/).
 import assert from "node:assert/strict";
@@ -9,8 +9,12 @@ import test from "node:test";
 import crypto from "node:crypto";
 
 import {
+  DEFAULT_RETRY_DELAYS,
   UPSTREAM_PORT,
   alertText,
+  basicAuthorization,
+  isApiPath,
+  withoutAuthToken,
   parseAlertPort,
   parseBasePath,
   parseByteLimit,
@@ -18,13 +22,16 @@ import {
   parseListenHost,
   parseLoginUrl,
   parsePort,
+  parseRetryDelays,
   parseSessionTitle,
   parseTokenDigest,
   prefixLocation,
+  presentsPassword,
   rewriteCss,
   rewriteHtml,
   rewriteManifest,
   routeRequestUrl,
+  serverPassword,
   tokenMatches,
 } from "./configuration.mjs";
 
@@ -52,7 +59,53 @@ test("the port of the front process is a port other than the one of OpenCode beh
   for (const value of ["0", "65536", "http", "80a", "-1", "1.5"]) {
     assert.throws(() => parsePort(value), /OPENCODE_PORT is .*; it must be a port number from 1 to 65535/, value);
   }
-  assert.throws(() => parsePort(String(UPSTREAM_PORT)), new RegExp(`OPENCODE_PORT is ${UPSTREAM_PORT}, the port OpenCode itself listens on behind OPENCODE_BASE_PATH`));
+  assert.throws(() => parsePort(String(UPSTREAM_PORT)), new RegExp(`OPENCODE_PORT is ${UPSTREAM_PORT}, the port OpenCode itself listens on behind the front process`));
+});
+
+test("a configured server password is required, without one the server gets a random password of this start", () => {
+  assert.deepEqual(serverPassword({ OPENCODE_SERVER_PASSWORD: "secret" }), { password: "secret", required: true });
+  assert.deepEqual(serverPassword({ OPENCODE_PASSWORD: "secret" }), { password: "secret", required: true });
+  assert.deepEqual(serverPassword({ OPENCODE_SERVER_PASSWORD: "", OPENCODE_PASSWORD: "" }, () => "random"), { password: "random", required: false });
+  const first = serverPassword({});
+  const second = serverPassword({});
+  assert.equal(first.required, false);
+  assert.match(first.password, /^[A-Za-z0-9_-]{43}$/);
+  assert.notEqual(first.password, second.password);
+  assert.throws(() => serverPassword({ OPENCODE_SERVER_PASSWORD: "a", OPENCODE_PASSWORD: "b" }), /OPENCODE_SERVER_PASSWORD and OPENCODE_PASSWORD are both set; set one of them/);
+});
+
+test("the server password is the password of the user opencode, in Basic authentication or as auth_token", () => {
+  assert.equal(basicAuthorization("pw"), "Basic b3BlbmNvZGU6cHc=");
+  const token = encodeURIComponent(Buffer.from("opencode:pw").toString("base64"));
+  assert.equal(presentsPassword("/", "Basic b3BlbmNvZGU6cHc=", "pw"), true);
+  assert.equal(presentsPassword("/", "basic   b3BlbmNvZGU6cHc=", "pw"), true);
+  assert.equal(presentsPassword(`/x?a=1&auth_token=${token}#y`, undefined, "pw"), true);
+  for (const [url, header] of [
+    ["/", undefined], ["/", ""], ["/", basicAuthorization("other")], ["/", "Basic b3RoZXI6cHc="], ["/", "Bearer pw"], ["/", "Basic"],
+    [`/?auth_token=${encodeURIComponent(Buffer.from("opencode:no").toString("base64"))}`, undefined], ["/?auth_token=", undefined],
+  ]) {
+    assert.equal(presentsPassword(url, header, "pw"), false, `${url} ${header}`);
+  }
+  // OpenCode reads auth_token first: a wrong one is not made good by a right Basic header
+  assert.equal(presentsPassword(`/?auth_token=${encodeURIComponent(Buffer.from("opencode:no").toString("base64"))}`, basicAuthorization("pw"), "pw"), false);
+  assert.equal(presentsPassword(`/?auth_token=${token}`, basicAuthorization("other"), "pw"), true);
+});
+
+test("the API of OpenCode lies below /api", () => {
+  for (const path of ["/api", "/api/", "/api/session", "/api/session/ses_1/message"]) assert.equal(isApiPath(path), true, path);
+  for (const path of ["/", "/apis", "/_assets/index.js", "/session", "/x/api/session"]) assert.equal(isApiPath(path), false, path);
+  // a path a server could resolve to a place outside the API counts as none
+  for (const path of ["/api/../x", "/api/./x", "/api/..", "/api/%2e%2e/x", "/api/%2E%2E/x", "/api%2f..%2fx", "/api/x%5c..", "/api\\..\\x"]) {
+    assert.equal(isApiPath(path), false, path);
+  }
+});
+
+test("the address keeps everything but the auth_token of the client", () => {
+  assert.equal(withoutAuthToken("/api/event"), "/api/event");
+  assert.equal(withoutAuthToken("/api/event?auth_token=b3BlbmNvZGU6eA%3D%3D"), "/api/event");
+  assert.equal(withoutAuthToken("/api/session?search=Alerts&auth_token=x&limit=5#top"), "/api/session?search=Alerts&limit=5#top");
+  assert.equal(withoutAuthToken("/api/pty/1/connect?auth%5Ftoken=x&auth_token=y&cursor=2"), "/api/pty/1/connect?cursor=2");
+  assert.equal(withoutAuthToken("/x?auth_tokens=1&%E0%A4%A=2"), "/x?auth_tokens=1&%E0%A4%A=2");
 });
 
 test("a request below the base path loses the base path, the bare base path goes to its slash form", () => {
@@ -80,9 +133,10 @@ test("the page loads the browser script first and names its files below the base
   const html = rewriteHtml(fixture("index.html"), "/opencode");
   assert.match(html, /<head>\n<script src="\/opencode\/opencode-base-path.js"><\/script>\n\s*<meta charset="utf-8" \/>/);
   assert.ok(html.indexOf("opencode-base-path.js") < html.indexOf("oc-theme-preload-script"));
-  assert.match(html, /<script type="module" crossorigin src="\/opencode\/assets\/index-BVEDUzgq.js"><\/script>/);
-  assert.match(html, /<link rel="stylesheet" crossorigin href="\/opencode\/assets\/index-DLiUNAg_.css">/);
-  assert.match(html, /href="\/opencode\/favicon-v3.svg"/);
+  assert.match(html, /<script type="module" crossorigin src="\/opencode\/_assets\/index-mjZ1NlsZ.js"><\/script>/);
+  assert.match(html, /<link rel="modulepreload" crossorigin href="\/opencode\/_assets\/solid-DqNkeKnl.js">/);
+  assert.match(html, /<link rel="stylesheet" crossorigin href="\/opencode\/_assets\/index-f1dDlslT.css">/);
+  assert.match(html, /href="\/opencode\/icons\/prod\/favicon.ico"/);
   assert.match(html, /href="\/opencode\/site.webmanifest"/);
   assert.deepEqual([...html.matchAll(/\s(?:src|href)="\/(?!opencode\/)[^"]*"/g)].map((match) => match[0]), []);
   // the inline theme script keeps its text, so its hash in the content security policy still holds
@@ -121,7 +175,7 @@ test("the page carries the bar with the login link before the interface, at the 
   for (const base of ["", "/opencode"]) {
     const html = rewriteHtml(fixture("index.html"), base, url);
     assert.match(html, new RegExp(`<link rel="stylesheet" href="${base}/opencode-login-link.css">\\n</head>`));
-    assert.match(html, /<body [^>]*>\n<nav id="litellm-subscription-bar" aria-label="LiteLLM subscriptions"><a id="litellm-subscription-login" data-opencode-keep-url href="https:\/\/swarm-01\/litellm\/mysubs\?next=\/a&amp;b=%22c%22" target="_blank" rel="noopener noreferrer">Subscription login<\/a><\/nav>\n\s*<noscript>/);
+    assert.match(html, /<body\s[^>]*>\n<nav id="litellm-subscription-bar" aria-label="LiteLLM subscriptions"><a id="litellm-subscription-login" data-opencode-keep-url href="https:\/\/swarm-01\/litellm\/mysubs\?next=\/a&amp;b=%22c%22" target="_blank" rel="noopener noreferrer">Subscription login<\/a><\/nav>\n\s*<noscript>/);
     assert.ok(html.indexOf("litellm-subscription-bar") < html.indexOf('id="root"'));
     // the link is markup; the page gets no script of its own for it
     assert.equal(html.match(/<script/g).length, fixture("index.html").match(/<script/g).length + (base ? 1 : 0));
@@ -160,6 +214,24 @@ test("the alert session has a title of one line, the body a limit", () => {
   for (const value of ["0", "-1", "1.5", "1MB", "9007199254740993"]) {
     assert.throws(() => parseByteLimit(value), /OPENCODE_ALERT_MAX_BYTES is .*; it must be a number of bytes from 1/, value);
   }
+});
+
+test("the pauses before a new try are seconds separated by commas, 1,2,5,10,30,60 by default", () => {
+  assert.deepEqual(parseRetryDelays(undefined), [1000, 2000, 5000, 10000, 30000, 60000]);
+  assert.deepEqual(parseRetryDelays(" "), [1000, 2000, 5000, 10000, 30000, 60000]);
+  assert.deepEqual(parseRetryDelays("3, 7"), [3000, 7000]);
+  for (const value of ["0", "-1", "1.5", "1,,2", "1,x", "100000"]) {
+    assert.throws(() => parseRetryDelays(value), /OPENCODE_RETRY_DELAYS is .*; it must be seconds from 1 to 99999 separated by commas/, value);
+  }
+});
+
+// the image sets the same default in its environment for the commands of
+// OpenCode that run without the front process, such as the plugin
+test("the image sets the default pauses of the front process in its environment", () => {
+  const dockerfile = fs.readFileSync(new URL("../Dockerfile.sandbox", import.meta.url), "utf8");
+  const set = dockerfile.match(/^\s*OPENCODE_RETRY_DELAYS="([^"]*)"/m);
+  assert.ok(set, "Dockerfile.sandbox sets no OPENCODE_RETRY_DELAYS");
+  assert.equal(set[1], DEFAULT_RETRY_DELAYS);
 });
 
 test("a Grafana webhook becomes its title and message, with the login link last", () => {
@@ -235,6 +307,11 @@ test("the web manifest names its icons and its start relative to itself", () => 
   assert.equal(manifest.id, "./");
   assert.equal(manifest.start_url, "./");
   assert.equal(manifest.scope, "./");
-  assert.deepEqual(manifest.icons.map((icon) => icon.src), ["./web-app-manifest-192x192.png", "./web-app-manifest-512x512.png"]);
+  assert.deepEqual(manifest.icons.map((icon) => icon.src), [
+    "./icons/prod/web-app-manifest-192x192.png",
+    "./icons/prod/web-app-manifest-512x512.png",
+    "./icons/prod/web-app-manifest-192x192.png",
+    "./icons/prod/web-app-manifest-512x512.png",
+  ]);
   assert.equal(manifest.name, "OpenCode");
 });

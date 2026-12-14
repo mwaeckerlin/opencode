@@ -6,15 +6,15 @@
 # with its web interface.
 
 #
-# With OPENCODE_BASE_PATH, LITELLM_SUBSCRIPTION_LOGIN_URL,
-# OPENCODE_ALERT_TOKEN_SHA256 or OPENCODE_LISTEN_HOST, the front process
-# base-path/serve.mjs starts OpenCode on the loopback interface and serves it
-# below that path, with the login link, with the alert relay on its own port
-# where OPENCODE_ALERT_PORT names one, and on the addresses of
-# OPENCODE_LISTEN_HOST; the build stops when the interface of
-# this OpenCode release no longer carries the code the front process adjusts
-# (base-path/patch-upstream.mjs). OpenCode loads the plugin
-# plugin/subscription-login.js from OPENCODE_CONFIG_DIR.
+# The front process base-path/serve.mjs starts the server of OpenCode on the
+# loopback interface and serves it on OPENCODE_PORT: with the server password
+# or open to whoever reaches the port, below OPENCODE_BASE_PATH, with the login
+# link, with the alert relay on its own port where OPENCODE_ALERT_PORT names
+# one, and on the addresses of OPENCODE_LISTEN_HOST; the build stops when the
+# interface of this OpenCode release no longer carries the code the front
+# process adjusts (base-path/patch-upstream.mjs). OpenCode loads the plugin
+# plugin/subscription-login.js from the directory plugins/subscription-login of
+# OPENCODE_CONFIG_DIR.
 
 FROM mwaeckerlin/sandbox-base AS sandbox
 ENV CONTAINERNAME="opencode" \
@@ -33,12 +33,28 @@ ENV CONTAINERNAME="opencode" \
     OPENCODE_ALERT_HOST="" \
     OPENCODE_LISTEN_HOST="" \
     OPENCODE_LISTEN_TIMEOUT="120" \
+    OPENCODE_RETRY_DELAYS="1,2,5,10,30,60" \
     OPENCODE_CONFIG_DIR="/usr/local/lib/opencode-config"
 COPY base-path/configuration.mjs base-path/serve.mjs base-path/patch-upstream.mjs base-path/opencode-base-path.js base-path/opencode-login-link.css lib/listen-addresses.mjs /usr/local/lib/opencode-base-path/
 # maps #listen-addresses to the file beside it, as package.json does in the
 # project
 COPY files/image-package.json /usr/local/lib/opencode-base-path/package.json
-COPY plugin/subscription-login.js /usr/local/lib/opencode-config/plugins/
+# the commands of the OpenCode CLI (models, mcp list) write the file
+# service.json of their background service into OPENCODE_CONFIG_DIR, through a
+# temporary file and a rename, so the group of the image user may create files
+# there; the directory belongs to root, and the sticky bit keeps the image user
+# from renaming or removing what root owns. Every name OpenCode 2 loads from
+# that directory exists and belongs to root: the plugin, the empty directories
+# of plugins, agents, modes, commands, skills, project overlays and themes, and
+# empty configuration and instruction files, so the image user can neither
+# replace the plugin nor add a plugin, a configuration or instructions there
+RUN install -d -m 1775 -o root -g ${RUN_GROUP} /usr/local/lib/opencode-config \
+    && cd /usr/local/lib/opencode-config \
+    && install -d -m 0755 -o root -g root plugin plugins agent agents mode modes command commands skill skills project themes \
+    && printf '{}\n' > opencode.json \
+    && printf '{}\n' > opencode.jsonc \
+    && install -m 0644 /dev/null AGENTS.md
+COPY plugin/subscription-login.js /usr/local/lib/opencode-config/plugins/subscription-login/index.js
 RUN node /usr/local/lib/opencode-base-path/patch-upstream.mjs verify
 COPY --chmod=0755 files/sandbox-entrypoint.sh /entrypoint.sh
 RUN install -d -o ${RUN_USER} -g ${RUN_GROUP} /workspace

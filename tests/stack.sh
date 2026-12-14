@@ -17,6 +17,66 @@ E2E_LABEL="opencode.e2e-owner"
 # the stacks of two checkouts get two subnets; docker refuses a subnet that
 # overlaps the one of another network
 export E2E_DELEGATION_PREFIX="10.$((128 + 0x${E2E_OWNER:0:2} % 64)).$((0x${E2E_OWNER:2:2}))"
+# the seconds the removal of a stack and of its images may take, before the
+# start and at the end of a runner
+REMOVAL_SECONDS="${OPENCODE_E2E_REMOVAL_SECONDS:-60}"
+if [[ ! "${REMOVAL_SECONDS}" =~ ^[0-9]+$ || ${REMOVAL_SECONDS} -lt 1 ]]; then
+    echo "FAIL  OPENCODE_E2E_REMOVAL_SECONDS «${REMOVAL_SECONDS}» is no number of seconds from 1"
+    exit 2
+fi
+# OPENCODE_TEST_DEADLINE: a time in seconds since 1970 at which every docker
+# call of a runner without a job budget of its own ends, such as the image
+# contracts of `npm run test:contracts`; job_budget (tests/e2e-common.sh)
+# replaces it with the budget of its run. REMOVAL_END, REMOVAL_SECONDS after
+# it, ends every removal of every runner that sources this file with the same
+# OPENCODE_TEST_DEADLINE, a removal nested in another one included, so all of
+# them end at one time.
+if [[ -n "${OPENCODE_TEST_DEADLINE:-}" ]]; then
+    if [[ ! "${OPENCODE_TEST_DEADLINE}" =~ ^[0-9]+$ ]]; then
+        echo "FAIL  OPENCODE_TEST_DEADLINE «${OPENCODE_TEST_DEADLINE}» is no time in seconds since 1970"
+        exit 2
+    fi
+    JOB_UNTIL=$((SECONDS + OPENCODE_TEST_DEADLINE - $(date +%s)))
+    REMOVAL_END=$((JOB_UNTIL + REMOVAL_SECONDS))
+fi
+
+# docker <argument>…: every docker call of a runner ends at a deadline, so a
+# daemon that stalls cannot hold the runner until the pipeline ends its job.
+# During a removal the call ends at REMOVAL_UNTIL, or at REMOVAL_END where
+# that comes first, and runs in a process group of its own, which a further
+# INT or TERM to the group of the runner does not reach, so the removal ends;
+# once the removal time is over a call ends at once with the status 124 of
+# timeout and does not run. Otherwise the call ends at the end of the job
+# budget (JOB_UNTIL, tests/e2e-common.sh, or OPENCODE_TEST_DEADLINE), in the
+# process group of the runner, and once the budget is spent a call ends at once
+# with 124 and does not run. -k 10: a call that ignores TERM ends 10 s later.
+# Without either deadline the call is unbounded.
+docker() {
+    local left until budget="OPENCODE_E2E_JOB_SECONDS=${JOB_SECONDS:-}"
+    [[ -n "${JOB_SECONDS:-}" ]] || budget="OPENCODE_TEST_DEADLINE=${OPENCODE_TEST_DEADLINE:-}"
+    if [[ -n "${REMOVAL_UNTIL:-}" ]]; then
+        until=${REMOVAL_UNTIL}
+        if [[ -n "${REMOVAL_END:-}" ]] && ((REMOVAL_END < until)); then
+            until=${REMOVAL_END}
+        fi
+        left=$((until - SECONDS))
+        if ((left < 1)); then
+            echo "the removal time is over, so the call docker $* does not run" >&2
+            return 124
+        fi
+        timeout -k 10 "${left}" docker "$@"
+    elif [[ -n "${JOB_UNTIL:-}" ]]; then
+        left=$((JOB_UNTIL - SECONDS))
+        if ((left < 1)); then
+            [[ -n "${JOB_SPENT:-}" ]] || echo "the job budget ${budget} is spent, so no further docker call runs before the removal" >&2
+            JOB_SPENT=yes
+            return 124
+        fi
+        timeout -k 10 --foreground "${left}" docker "$@"
+    else
+        command docker "$@"
+    fi
+}
 
 # stack_image <stack> <image>: the tag of an image of the stack of this checkout
 stack_image() {
@@ -32,9 +92,10 @@ stack_use() {
     E2E_IMAGE_MCP_SIMULATED="$(stack_image "$1" mcp-simulated)"
     E2E_IMAGE_PROXY="$(stack_image "$1" proxy)"
     E2E_IMAGE_BROWSER="$(stack_image "$1" browser)"
-    export E2E_IMAGE_SANDBOX E2E_IMAGE_GATEWAY E2E_IMAGE_MCP_SIMULATED E2E_IMAGE_PROXY E2E_IMAGE_BROWSER
+    E2E_IMAGE_AUTHENTIK="$(stack_image "$1" authentik)"
+    export E2E_IMAGE_SANDBOX E2E_IMAGE_GATEWAY E2E_IMAGE_MCP_SIMULATED E2E_IMAGE_PROXY E2E_IMAGE_BROWSER E2E_IMAGE_AUTHENTIK
     # the images built on another image of the list come before it
-    STACK_IMAGES=("${E2E_IMAGE_BROWSER}" "${E2E_IMAGE_PROXY}" "${E2E_IMAGE_MCP_SIMULATED}" "${E2E_IMAGE_SANDBOX}" "${E2E_IMAGE_GATEWAY}")
+    STACK_IMAGES=("${E2E_IMAGE_BROWSER}" "${E2E_IMAGE_AUTHENTIK}" "${E2E_IMAGE_PROXY}" "${E2E_IMAGE_MCP_SIMULATED}" "${E2E_IMAGE_SANDBOX}" "${E2E_IMAGE_GATEWAY}")
     local lock="${E2E_LOCK_DIR:-${TMPDIR:-/tmp}}/opencode-e2e-$1-${E2E_OWNER}.lock"
     mkdir -p "$(dirname "${lock}")"
     exec 9> "${lock}"
@@ -42,6 +103,24 @@ stack_use() {
         echo "FAIL  another command of the stack $1 of this checkout runs"
         exit 1
     fi
+}
+
+# stack_tag_pushed: with E2E_IMAGE, the repository of images that are built
+# already, such as mwaeckerlin/opencode, which the pipeline pulls, the stack
+# tests <E2E_IMAGE>:sandbox and <E2E_IMAGE>:gateway as they are: they get the
+# tags of the stack, and the runner does not build them. Returns 1 without
+# E2E_IMAGE; ends the runner when an image cannot be tagged.
+stack_tag_pushed() {
+    local name tag
+    [[ -n "${E2E_IMAGE:-}" ]] || return 1
+    for name in sandbox gateway; do
+        tag="E2E_IMAGE_${name^^}"
+        if ! docker tag "${E2E_IMAGE}:${name}" "${!tag}"; then
+            echo "FAIL  the image ${E2E_IMAGE}:${name} could not be tagged as ${!tag}"
+            exit 1
+        fi
+    done
+    echo "==> testing ${E2E_IMAGE}:sandbox and ${E2E_IMAGE}:gateway as they are"
 }
 
 # owned_rows <what> <listing>: every line of a listing of "<id or name> <owner
@@ -62,7 +141,7 @@ owned_rows() {
 # their ids; a listing that fails, a line that is no id, and a removal that
 # fails all fail
 check_run_down() {
-    local ids id
+    local ids id REMOVAL_UNTIL="${REMOVAL_UNTIL:-$((SECONDS + REMOVAL_SECONDS))}"
     if ! ids=$(docker ps -a --no-trunc --quiet --filter "label=${E2E_LABEL}=${E2E_OWNER}" --filter "label=opencode.check-run=$1"); then
         echo "the containers of the check run $1 could not be listed" >&2
         return 1
@@ -117,9 +196,11 @@ stack_owned() {
 
 # stack_images_down: removes the images of STACK_IMAGES that exist; an image is
 # absent only when the listing succeeded and printed nothing, so a failed
-# listing and a failed removal both fail
+# listing and a failed removal both fail. Like stack_down and check_run_down
+# it ends within REMOVAL_SECONDS of its start, or at the deadline of the
+# removal that called it.
 stack_images_down() {
-    local image listing
+    local image listing REMOVAL_UNTIL="${REMOVAL_UNTIL:-$((SECONDS + REMOVAL_SECONDS))}"
     for image in "${STACK_IMAGES[@]}"; do
         if ! listing=$(docker image ls --quiet --filter "reference=${image}"); then
             echo "the image ${image} could not be looked up, so it stays" >&2
@@ -134,8 +215,10 @@ stack_images_down() {
 
 # stack_down: removes the stack of COMPOSE with its volumes and then the images
 # of the stack, when the stack is this checkout's; a failed stack removal keeps
-# the images, and a failed removal of the stack or of an image is the result
+# the images, and a failed removal of the stack or of an image is the result;
+# every docker call of it ends within REMOVAL_SECONDS of its start
 stack_down() {
+    local REMOVAL_UNTIL="${REMOVAL_UNTIL:-$((SECONDS + REMOVAL_SECONDS))}"
     stack_owned || return 1
     "${COMPOSE[@]}" down --volumes --remove-orphans || return 1
     stack_images_down

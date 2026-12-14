@@ -1,6 +1,7 @@
-// Unit tests of plugin/subscription-login.js with a client that records what
-// the plugin posts, fed with the events OpenCode 1.19.4 sends when LiteLLM
-// answers 401 (the error object as measured in the image).
+// Unit tests of plugin/subscription-login.js with a context that hands the
+// plugin a fixed list of events and records what it posts. The events are the
+// ones OpenCode 2.5.1 sent when LiteLLM answered 401, as measured in the
+// image of sandbox-base.
 import assert from "node:assert/strict";
 import test from "node:test";
 
@@ -9,102 +10,233 @@ import * as plugin from "./subscription-login.js";
 const LOGIN = "https://litellm.example.com/mysubs";
 
 const ERROR = {
-  name: "APIError",
-  data: {
-    message: "litellm.AuthenticationError: mysubs: the ChatGPT login of openai-codex expired (invalid_grant); sign in again",
-    statusCode: 401,
-    isRetryable: false,
-    responseBody: "{\"error\":{\"message\":\"litellm.AuthenticationError: mysubs: the ChatGPT login of openai-codex expired (invalid_grant); sign in again\",\"type\":\"auth_error\",\"param\":\"None\",\"code\":\"401\"}}",
-  },
+  type: "provider.auth",
+  message: "litellm.AuthenticationError: token expired",
+  status: 401,
+  response: { body: "{\"error\":{\"message\":\"litellm.AuthenticationError: token expired\",\"type\":\"auth_error\",\"code\":\"401\"}}" },
 };
 
-const answer = (sessionID, providerID, modelID) => ({
-  type: "message.updated",
-  properties: { sessionID, info: { id: `msg_${sessionID}`, role: "assistant", sessionID, providerID, modelID } },
+const step = (sessionID, providerID, id) => ({
+  id: `evt_step_${sessionID}`,
+  created: 1797104561173,
+  type: "session.step.started",
+  location: { directory: "/workspace" },
+  data: { sessionID, agent: "build", model: { id, providerID, variant: "default" }, assistantMessageID: `msg_${sessionID}`, started: 1797104561162 },
 });
-const failure = (sessionID, error = ERROR) => ({ type: "session.error", properties: { sessionID, error } });
+const failure = (sessionID, error = ERROR) => ({ id: `evt_failed_${sessionID}`, created: 1797104561176, type: "session.execution.failed", data: { sessionID, error } });
+const interrupted = (sessionID) => ({ id: `evt_interrupted_${sessionID}`, type: "session.execution.interrupted", data: { sessionID } });
+const deleted = (sessionID) => ({ id: `evt_deleted_${sessionID}`, type: "session.deleted", data: { sessionID } });
 
-async function load(env, result = { data: { info: { role: "user" } } }) {
+// Runs the plugin over the events, with the pauses the front process hands to
+// OpenCode; `refuse` makes posting fail.
+async function run(env, events, refuse) {
   const saved = { ...process.env };
-  Object.assign(process.env, env);
+  Object.assign(process.env, { OPENCODE_RETRY_DELAYS: "1" }, env);
   for (const [name, value] of Object.entries(env)) if (value === undefined) delete process.env[name];
   const posted = [];
-  const logged = [];
-  const client = {
-    session: { prompt: async (request) => (posted.push(request), result) },
-    app: { log: async (request) => logged.push(request) },
+  const errors = [];
+  const consoleError = console.error;
+  console.error = (text) => errors.push(String(text));
+  let subscribed = false;
+  const ctx = {
+    event: {
+      subscribe: ({ signal }) => {
+        subscribed = true;
+        assert.ok(signal instanceof AbortSignal);
+        // the stream stays open after its events, as the one of OpenCode does,
+        // until the plugin is disposed
+        return (async function* () {
+          for (const event of events) yield event;
+          if (!signal.aborted) await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }));
+        })();
+      },
+    },
+    session: {
+      prompt: async (input) => {
+        posted.push(input);
+        if (refuse) throw new Error("Session not found: " + input.sessionID);
+        return { id: "msg_1", sessionID: input.sessionID, type: "user", payload: { text: input.text }, delivery: "steer" };
+      },
+    },
   };
   try {
-    const hooks = await plugin.SubscriptionLogin({ client });
-    return { hooks, posted, logged };
+    const dispose = await plugin.default.setup(ctx);
+    if (dispose) await dispose();
+    return { dispose, posted, errors, subscribed };
   } finally {
+    console.error = consoleError;
     process.env = saved;
   }
 }
 
-test("the file exports the plugin alone, because OpenCode calls every export as a plugin", () => {
-  assert.deepEqual(Object.keys(plugin), ["SubscriptionLogin"]);
+test("the file exports the plugin alone, with its id", () => {
+  assert.deepEqual(Object.keys(plugin), ["default"]);
+  assert.equal(plugin.default.id, "subscription-login");
+  assert.equal(typeof plugin.default.setup, "function");
 });
 
-test("a failed subscription model gets the login link in its session, without an answer of the model", async () => {
-  const { hooks, posted } = await load({ LITELLM_SUBSCRIPTION_LOGIN_URL: LOGIN, LITELLM_SUBSCRIPTION_MODEL_PREFIX: undefined });
-  await hooks.event({ event: answer("ses_a", "litellm", "mysubs/gpt-5") });
-  await hooks.event({ event: failure("ses_a") });
+test("a failed subscription model gets the login link in its session, without a new run of the agent", async () => {
+  const { posted, errors } = await run({ LITELLM_SUBSCRIPTION_LOGIN_URL: LOGIN, LITELLM_SUBSCRIPTION_MODEL_PREFIX: undefined }, [
+    step("ses_a", "litellm", "mysubs/gpt-5"),
+    failure("ses_a"),
+  ]);
   assert.deepEqual(posted, [{
-    path: { id: "ses_a" },
-    body: {
-      noReply: true,
-      parts: [{ type: "text", text: `The subscription model mysubs/gpt-5 failed: ${ERROR.data.message}\n\nSign in again: ${LOGIN}` }],
-    },
+    sessionID: "ses_a",
+    text: `The subscription model mysubs/gpt-5 failed: ${ERROR.message}\n\nSign in again: ${LOGIN}`,
+    resume: false,
   }]);
+  assert.deepEqual(errors, []);
 });
 
-test("another model, another provider, an aborted answer and an error without its model get no link", async () => {
-  const { hooks, posted } = await load({ LITELLM_SUBSCRIPTION_LOGIN_URL: LOGIN });
-  await hooks.event({ event: answer("ses_b", "litellm", "gpt-4o-mini") });
-  await hooks.event({ event: failure("ses_b") });
-  await hooks.event({ event: answer("ses_c", "openai", "mysubs/gpt-5") });
-  await hooks.event({ event: failure("ses_c") });
-  await hooks.event({ event: answer("ses_d", "litellm", "mysubs/gpt-5") });
-  await hooks.event({ event: failure("ses_d", { name: "MessageAbortedError", data: { message: "Aborted" } }) });
-  await hooks.event({ event: failure("ses_unknown") });
-  await hooks.event({ event: { type: "session.error", properties: { error: ERROR } } });
+test("another model, another provider, a run the user stopped and an error without its model get no link", async () => {
+  const { posted } = await run({ LITELLM_SUBSCRIPTION_LOGIN_URL: LOGIN }, [
+    step("ses_b", "litellm", "gpt-4o-mini"),
+    failure("ses_b"),
+    step("ses_c", "openai", "mysubs/gpt-5"),
+    failure("ses_c"),
+    step("ses_d", "litellm", "mysubs/gpt-5"),
+    interrupted("ses_d"),
+    failure("ses_unknown"),
+    { type: "session.execution.failed", data: { error: ERROR } },
+    { type: "server.connected", data: { stream: "x" } },
+  ]);
   assert.deepEqual(posted, []);
 });
 
 test("the prefix of the subscription models is a setting", async () => {
-  const { hooks, posted } = await load({ LITELLM_SUBSCRIPTION_LOGIN_URL: LOGIN, LITELLM_SUBSCRIPTION_MODEL_PREFIX: "chatgpt-" });
-  await hooks.event({ event: answer("ses_e", "litellm", "mysubs/gpt-5") });
-  await hooks.event({ event: failure("ses_e") });
-  await hooks.event({ event: answer("ses_f", "litellm", "chatgpt-5") });
-  await hooks.event({ event: failure("ses_f") });
-  assert.deepEqual(posted.map((request) => request.path.id), ["ses_f"]);
+  const { posted } = await run({ LITELLM_SUBSCRIPTION_LOGIN_URL: LOGIN, LITELLM_SUBSCRIPTION_MODEL_PREFIX: "chatgpt-" }, [
+    step("ses_e", "litellm", "mysubs/gpt-5"),
+    failure("ses_e"),
+    step("ses_f", "litellm", "chatgpt-5"),
+    failure("ses_f"),
+  ]);
+  assert.deepEqual(posted.map((input) => input.sessionID), ["ses_f"]);
 });
 
-test("the model of the last answer of a session decides", async () => {
-  const { hooks, posted } = await load({ LITELLM_SUBSCRIPTION_LOGIN_URL: LOGIN });
-  await hooks.event({ event: answer("ses_g", "litellm", "mysubs/gpt-5") });
-  await hooks.event({ event: answer("ses_g", "litellm", "gpt-4o-mini") });
-  await hooks.event({ event: failure("ses_g") });
-  await hooks.event({ event: answer("ses_g", "litellm", "mysubs/gpt-5") });
-  await hooks.event({ event: { type: "message.updated", properties: { info: { role: "user", sessionID: "ses_g", model: { providerID: "litellm", modelID: "gpt-4o-mini" } } } } });
-  await hooks.event({ event: failure("ses_g") });
+test("the model of the last step of a session decides, and a deleted session is forgotten", async () => {
+  const { posted } = await run({ LITELLM_SUBSCRIPTION_LOGIN_URL: LOGIN }, [
+    step("ses_g", "litellm", "mysubs/gpt-5"),
+    step("ses_g", "litellm", "gpt-4o-mini"),
+    failure("ses_g"),
+    step("ses_g", "litellm", "mysubs/gpt-5"),
+    failure("ses_g"),
+    deleted("ses_g"),
+    failure("ses_g"),
+  ]);
   assert.equal(posted.length, 1);
+});
+
+test("a failure without a message names the model and the link alone", async () => {
+  const { posted } = await run({ LITELLM_SUBSCRIPTION_LOGIN_URL: LOGIN }, [
+    step("ses_i", "litellm", "mysubs/gpt-5"),
+    failure("ses_i", { type: "provider.unknown" }),
+  ]);
+  assert.equal(posted[0].text, `The subscription model mysubs/gpt-5 failed\n\nSign in again: ${LOGIN}`);
 });
 
 test("without a login address, or with one that is not http or https, the plugin does nothing", async () => {
   for (const value of [undefined, "", "javascript:alert(1)", "litellm/mysubs"]) {
-    const { hooks } = await load({ LITELLM_SUBSCRIPTION_LOGIN_URL: value });
-    assert.deepEqual(hooks, {}, String(value));
+    const { dispose, subscribed, posted } = await run({ LITELLM_SUBSCRIPTION_LOGIN_URL: value }, [step("ses_j", "litellm", "mysubs/gpt-5"), failure("ses_j")]);
+    assert.equal(dispose, undefined, String(value));
+    assert.equal(subscribed, false, String(value));
+    assert.deepEqual(posted, [], String(value));
+  }
+});
+
+test("an event stream that ends or fails is subscribed again, and the next failure still gets its link", { timeout: 10000 }, async () => {
+  const saved = { ...process.env };
+  process.env.LITELLM_SUBSCRIPTION_LOGIN_URL = LOGIN;
+  process.env.OPENCODE_RETRY_DELAYS = "1,2";
+  const errors = [];
+  const posted = [];
+  const consoleError = console.error;
+  console.error = (text) => errors.push(String(text));
+  // the first stream ends at once, the second fails, the third carries the failure
+  const streams = [
+    async function* () {},
+    async function* () {
+      throw new Error("socket hang up");
+    },
+    async function* (signal) {
+      yield step("ses_k", "litellm", "mysubs/gpt-5");
+      yield failure("ses_k");
+      if (!signal.aborted) await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }));
+    },
+  ];
+  let subscriptions = 0;
+  const ctx = {
+    event: { subscribe: ({ signal }) => streams[Math.min(subscriptions++, streams.length - 1)](signal) },
+    session: { prompt: async (input) => posted.push(input) },
+  };
+  try {
+    const dispose = await plugin.default.setup(ctx);
+    // the pauses before the second and third subscription are 1s and 2s; at
+    // most 8s in all, in steps of 50ms
+    for (let waited = 0; posted.length === 0 && waited < 8000; waited += 50) await new Promise((resolve) => setTimeout(resolve, 50));
+    await dispose();
+    assert.equal(subscriptions, 3);
+    assert.deepEqual(posted.map((input) => input.sessionID), ["ses_k"]);
+    assert.deepEqual(errors, [
+      "subscription-login: the events of OpenCode ended; subscribing again",
+      "subscription-login: the events of OpenCode could not be read: socket hang up; subscribing again",
+    ]);
+  } finally {
+    console.error = consoleError;
+    process.env = saved;
+  }
+});
+
+// Subscribes with OPENCODE_RETRY_DELAYS set to `value`; the first stream ends
+// at once, every later one stays open. Returns the subscriptions after `ms`.
+async function subscriptionsAfter(value, ms) {
+  const saved = { ...process.env };
+  process.env.LITELLM_SUBSCRIPTION_LOGIN_URL = LOGIN;
+  process.env.OPENCODE_RETRY_DELAYS = value;
+  const errors = [];
+  const consoleError = console.error;
+  console.error = (text) => errors.push(String(text));
+  let subscriptions = 0;
+  const ctx = {
+    event: {
+      subscribe: ({ signal }) =>
+        (async function* () {
+          if (subscriptions++ === 0) return;
+          if (!signal.aborted) await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }));
+        })(),
+    },
+    session: { prompt: async () => {} },
+  };
+  try {
+    const dispose = await plugin.default.setup(ctx);
+    await new Promise((resolve) => setTimeout(resolve, ms));
+    await dispose();
+    return { subscriptions, errors };
+  } finally {
+    console.error = consoleError;
+    process.env = saved;
+  }
+}
+
+test("the pause before a new subscription is the setting OPENCODE_RETRY_DELAYS", { timeout: 10000 }, async () => {
+  // a pause of 3s: the second subscription is not there after 2s, as it
+  // would be with a pause of 1s, and is there after 4s
+  assert.equal((await subscriptionsAfter("3", 2000)).subscriptions, 1);
+  assert.equal((await subscriptionsAfter("3", 4000)).subscriptions, 2);
+});
+
+test("a value of OPENCODE_RETRY_DELAYS that is no list of seconds is logged, and the plugin does not subscribe again", { timeout: 10000 }, async () => {
+  for (const value of ["0", "1,x", ""]) {
+    const { subscriptions, errors } = await subscriptionsAfter(value, 2000);
+    assert.equal(subscriptions, 1, JSON.stringify(value));
+    assert.deepEqual(errors, [
+      `subscription-login: OPENCODE_RETRY_DELAYS is ${JSON.stringify(value)}, no list of seconds from 1 to 99999; the plugin does not subscribe again to events that end`,
+      "subscription-login: the events of OpenCode ended",
+    ]);
   }
 });
 
 test("a link OpenCode refuses to take is logged with the session", async () => {
-  const { hooks, posted, logged } = await load({ LITELLM_SUBSCRIPTION_LOGIN_URL: LOGIN }, { error: { name: "NotFoundError" } });
-  await hooks.event({ event: answer("ses_h", "litellm", "mysubs/gpt-5") });
-  await hooks.event({ event: failure("ses_h") });
+  const { posted, errors } = await run({ LITELLM_SUBSCRIPTION_LOGIN_URL: LOGIN }, [step("ses_h", "litellm", "mysubs/gpt-5"), failure("ses_h")], true);
   assert.equal(posted.length, 1);
-  assert.equal(logged.length, 1);
-  assert.equal(logged[0].body.level, "error");
-  assert.deepEqual(logged[0].body.extra, { session: "ses_h", error: { name: "NotFoundError" } });
+  assert.deepEqual(errors, ["subscription-login: the login link could not be posted into the session ses_h: Session not found: ses_h"]);
 });

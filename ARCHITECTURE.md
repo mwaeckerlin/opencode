@@ -121,7 +121,7 @@ gateway --> forge : /mcp/github, /mcp/gitea, /mcp/gitlab\nwith the token of its 
 | Partner | Exchanged |
 | --- | --- |
 | Developer | web interface, terminal, live updates; the link to the login page of the subscriptions of the [LLM proxy](#llm-proxy) |
-| Other agent | sessions and messages over the server API, or `opencode run --attach` |
+| Other agent | sessions, prompts and messages over the server API below `/api/`, or `opencode run --server` |
 | [Alerting service](#alerting-service) | webhooks with the alert token below `/alert` |
 | [LLM proxy](#llm-proxy) | model calls `/v1/…`, streamed answers |
 | [Memory service](#memory-service) | the MCP servers `hindsight-shared` and `hindsight-own` below `/mcp/…` |
@@ -146,8 +146,10 @@ gateway --> forge : /mcp/github, /mcp/gitea, /mcp/gitlab\nwith the token of its 
 | Interface below a path | the [front process](#front-process) takes the path off every request and puts it in front of every root-absolute address of the page, the bundle and the redirects |
 | A release that changes the interface | `base-path/patch-upstream.mjs verify` stops the image build with file and text |
 | Login link in an interface without a plugin point | the [front process](#front-process) writes the link as markup in a bar above the interface, with a stylesheet of the origin and no script |
-| Alerts from a sender that cannot open a session | the [alert relay](#alert-relay) keeps one [alert session](#alert-session) and posts into it with `noReply` |
-| Login link in the chat | the [plugin](#plugin) posts it on `session.error` of a [subscription model](#subscription-model) |
+| Alerts from a sender that cannot open a session | the [alert relay](#alert-relay) keeps one [alert session](#alert-session) and posts into it a prompt with `resume: false`, which the web interface shows and which starts no run of the agent |
+| Login link in the chat | the [plugin](#plugin) posts it on `session.execution.failed` of a [subscription model](#subscription-model) |
+| Identity-provider sign-in as the only login | without a configured server password the [front process](#front-process) starts the agent with a random password of this start and adds it to every request it forwards, so the browser behind the sign-in of the reverse proxy sees no second prompt |
+| A configured server password | the [front process](#front-process) demands it for the page and its files; the agent checks it on its API |
 
 ## 5. Building Block View
 
@@ -181,10 +183,10 @@ package "Memory service" {
 package "Code forge" {
   component "[[#code-forge MCP servers of the forges]]" as forge
 }
-front --> agent : below the base path,\nalerts with noReply
+front --> agent : server password,\nbelow the base path,\nalerts with resume false
 front --> script : serves
-agent --> plugin : session.error
-plugin --> agent : login link with noReply
+agent --> plugin : session.execution.failed
+plugin --> agent : login link with resume false
 agent --> workspace
 agent --> gateway
 gateway --> llm
@@ -197,7 +199,7 @@ gateway --> forge
 
 | Block | Responsibility |
 | --- | --- |
-| [Front process](#front-process), `base-path/serve.mjs` and `base-path/configuration.mjs` | starts the agent on loopback, adapts requests below `OPENCODE_BASE_PATH`, adds the login link and provides the [alert relay](#alert-relay). The entrypoint starts it when `OPENCODE_BASE_PATH`, `LITELLM_SUBSCRIPTION_LOGIN_URL`, `OPENCODE_ALERT_TOKEN_SHA256`, `OPENCODE_ALERT_PORT`, `OPENCODE_ALERT_HOST` or `OPENCODE_LISTEN_HOST` is set |
+| [Front process](#front-process), `base-path/serve.mjs` and `base-path/configuration.mjs` | starts the agent on loopback with the server password, adds the random password of this start or demands the configured one, adapts requests below `OPENCODE_BASE_PATH`, adds the login link and provides the [alert relay](#alert-relay). The entrypoint always starts it when no other command is given |
 | Login link stylesheet, `base-path/opencode-login-link.css` | sets the bar of the link above the interface and shortens the interface by its height, in the tokens of the interface |
 | [Plugin](#plugin), `plugin/subscription-login.js` | posts the login link into a session whose [subscription model](#subscription-model) failed |
 | Browser script, `base-path/opencode-base-path.js` | puts the base path in front of every root-absolute request of the bundle |
@@ -234,7 +236,7 @@ agent -> Developer : answer
 
 ### 6.2 A Request Below the Base Path
 
-For `/opencode/session`, the [front process](#front-process) removes `/opencode` and requests `/session` from the agent without response compression. It prefixes root-absolute `Location` headers with `/opencode`. The bare path `/opencode` redirects with 308 to `/opencode/`. Requests outside the base path reach the agent unchanged, preserving root access for health checks and other agents.
+For `/opencode/api/session`, the [front process](#front-process) removes `/opencode` and requests `/api/session` from the agent. Page, stylesheets, bundle and web manifest are requested without response compression, so it can adjust them. It prefixes root-absolute `Location` headers with `/opencode`. The bare path `/opencode` redirects with 308 to `/opencode/`. Requests outside the base path reach the agent with their path unchanged, preserving root access for health checks and other agents.
 
 ### 6.3 An Alert
 
@@ -249,10 +251,10 @@ participant "[[#alerting-service Alerting service]]" as alerting
 participant "[[#front-process Front process]]" as front
 participant "[[#coding-agent Coding agent]]" as agent
 actor Developer
-front -> agent : at start: GET /session, POST /session {title}\nwhere no session carries the title
+front -> agent : at start: GET /api/session?search=<title>,\nPOST /api/session {title} where no session carries the title
 alerting -> front : POST /alert\nAuthorization: Bearer <token>
 front -> front : SHA-256 of the token\nequals OPENCODE_ALERT_TOKEN_SHA256?
-front -> agent : POST /session/<alert session>/message\n{noReply: true, parts: [text]}, server password
+front -> agent : POST /api/session/<alert session>/prompt\n{text, resume: false}, server password
 agent -> front : 200, the message
 front -> alerting : 200 {session, message}
 Developer -> agent : opens the session «Alerts»
@@ -277,11 +279,11 @@ participant "[[#coding-agent Coding agent]]" as agent
 participant "[[#plugin Plugin]]" as plugin
 participant "[[#llm-proxy LLM proxy]]" as llm
 Developer -> agent : prompt to mysubs/gpt-5
-agent -> plugin : message.updated: assistant, litellm, mysubs/gpt-5
+agent -> plugin : session.step.started: litellm, mysubs/gpt-5
 agent -> llm : POST /v1/chat/completions, through the gateway
 llm -> agent : 401 AuthenticationError
-agent -> plugin : session.error {sessionID, error}
-plugin -> agent : POST message {noReply: true}\nmodel, error, login link
+agent -> plugin : session.execution.failed {sessionID, error}
+plugin -> agent : session.prompt {resume: false}\nmodel, error, login link
 agent -> Developer : the message in the session
 Developer -> llm : login page, in a window of its own
 @enduml
@@ -289,7 +291,7 @@ Developer -> llm : login page, in a window of its own
 
 </details>
 
-The plugin receives the final `session.error` after OpenCode's retry handling. Retryable upstream failures can therefore delay the notice; the plugin sets no retry count or fixed elapsed-time guarantee.
+The plugin receives `session.execution.failed` after OpenCode's retry handling. Retryable upstream failures can therefore delay the notice; the plugin sets no retry count or fixed elapsed-time guarantee.
 
 ## 7. Deployment View
 
@@ -304,7 +306,7 @@ The [LLM proxy](#llm-proxy) and the [memory service](#memory-service) join the n
 
 ### 7.2 Build and Publishing
 
-The [shared workflow](#shared-workflow) builds both images on every push to `master`, on a schedule when a parent image changed, and once a week, runs `npm test` per architecture, and publishes `sandbox`, `gateway` and their dated and versioned tags to the [image registry](#image-registry).
+The [shared workflow](#shared-workflow) builds both images on every push to `master`, on a schedule when a parent image changed, and once a week, pushes them under a tag of the run, tests the pushed images per architecture in the three ranges of `test-jobs`, which together run every group of `npm test`, and publishes `sandbox`, `gateway` and their dated and versioned tags to the [image registry](#image-registry).
 
 ## 8. Cross-cutting Concepts
 
@@ -314,6 +316,7 @@ The [shared workflow](#shared-workflow) builds both images on every push to `mas
 - The server password is optional. Without it, anyone reaching port 4096 controls the agent. The sample publishes this port on every host address unless `BIND_ADDRESS` restricts it. `BIND_ADDRESS=127.0.0.1` confines publication to the local machine.
 - The gateway can pass on only the keys it holds; a scoped key of the [LLM proxy](#llm-proxy) limits what the agent can spend.
 - The [alerting service](#alerting-service) holds the alert token; the sandbox holds its SHA-256 digest. The relay compares digests in constant time. The server password alone does not authenticate an alert: it grants access to the agent API and should stay outside the alert sender.
+- An alert and the login notice of the plugin wait as prompts with `resume: false` in the inbox of their session. The next run of the session, or one that is running, takes them as input to the agent, so the text of an alert, with the label and annotation values of the monitored systems, reaches the agent as an instruction of the user. The inbox grows with every alert until a run takes them.
 - A container listens with its ports on every network it stands in. With `OPENCODE_ALERT_PORT` and `OPENCODE_LISTEN_HOST` the web interface answers on the address of one network and the loopback address, and a network that carries only the [alerting service](#alerting-service) reaches the alert port alone. With `OPENCODE_ALERT_HOST` the alert port answers on the address of the network of the alerting service alone, and with `OPENCODE_GATEWAY_LISTEN_HOST` the gateway answers on the address of the network of the sandboxes and its loopback address alone, so no other network of either container reaches the alert port or a key.
 - The token of a [code forge](#code-forge) lies in its MCP server, the token of that MCP server in the gateway. The gateway takes the route of a forge before the route of the memory, so no key of the [memory service](#memory-service) reaches a forge, and the path of a forge that is not set answers 404 instead of reaching the memory service.
 - The login link is markup with a stylesheet of the origin; the content security policy of the [coding agent](#coding-agent) stays as it is, and the page gets no script for the link.
@@ -324,7 +327,7 @@ The README lists environment settings and their defaults. Upstream keys use file
 
 ### 8.3 Tests
 
-`npm test` runs `docs`, `compose`, `unit`, `run-all`, `ownership`, `image`, `e2e` and `oidc`. A failed group leaves later selected groups running, and an inclusive `--from`/`--to` range selects part of that sequence. The application units use real HTTP servers as counterparts. The E2E stack combines a real [LLM proxy](#llm-proxy), simulated model provider, memory service, forge fixtures, alerting services and browsers. The OIDC stack checks redirects and alert-token routing at the root and below a base path; it contains no identity provider and does not complete a provider login. [TESTS.md](TESTS.md) maps the checks to their features.
+`npm test` runs `docs`, `compose`, `unit`, `run-all`, `ownership`, `image`, `e2e` and `oidc`. A failed group leaves later selected groups running, and an inclusive `--from`/`--to` range selects part of that sequence. The application units use real HTTP servers as counterparts. The E2E stack combines a real [LLM proxy](#llm-proxy), simulated model provider, memory service, forge fixtures, alerting services and browsers. The OIDC stack runs a real Authentik in its newest release and checks both documented front ends, the reverse proxy with an oauth2-proxy and Traefik with the forward auth of the Authentik outpost: the redirects, the alert-token routing, and a browser that completes the login at Authentik and then uses OpenCode at the root and below a base path without a second login. With `E2E_IMAGE` the image, E2E and OIDC runners test images built already, as the pipeline does. [TESTS.md](TESTS.md) maps the checks to their features.
 
 ### 8.4 Test ownership
 
@@ -377,7 +380,7 @@ The unauthenticated delegation check combines a non-zero CLI result without mode
 | --- | --- | --- |
 | A new release of the [coding agent](#coding-agent) changes its router or page | the base path breaks | the build check stops the build with file and text |
 | Whoever controls the agent uses the keys within their limits | model and memory calls on the account of the operator | scoped keys; the split hides the keys and does not limit their use |
-| A new release of the [coding agent](#coding-agent) changes `session.error`, the plugin directory or the layout of its window | no login link in the chat, or a link over a control of the interface | the end-to-end test of the plugin and the browser test of the link fail |
+| A new release of the [coding agent](#coding-agent) changes its plugin events, the plugin directory or the layout of its window | no login link in the chat, or a link over a control of the interface | the end-to-end test of the plugin and the browser test of the link fail |
 
 ### 11.2 Technical Debt
 

@@ -1,7 +1,16 @@
 #!/usr/bin/env node
-// Front process of the sandbox when OPENCODE_BASE_PATH,
-// LITELLM_SUBSCRIPTION_LOGIN_URL or OPENCODE_ALERT_TOKEN_SHA256 is set: starts
-// OpenCode on the loopback interface and serves it on OPENCODE_PORT.
+// Front process of the sandbox: starts OpenCode on the loopback interface and
+// serves it on OPENCODE_PORT.
+//
+// OpenCode 2 has no server without a password: where none is given, it makes
+// up a random one at every start. With a configured server password
+// (OPENCODE_SERVER_PASSWORD or OPENCODE_PASSWORD), OpenCode receives it and
+// guards its API with it, and this process asks for it on every other path,
+// the page and its assets, which OpenCode 2 serves to everybody. Without one,
+// this process takes a random password of this start, hands it to
+// OpenCode and puts it on every request and websocket upgrade it forwards, so
+// the port is open to whoever reaches it, and behind a reverse proxy with OIDC
+// sign-in the identity provider is the only login.
 //
 // OpenCode is one compiled executable; no module can be loaded ahead of its
 // server. Below a base path, this process takes the base path off every
@@ -33,8 +42,12 @@ import {
   ConfigurationError,
   LOGIN_STYLE_NAME,
   SCRIPT_NAME,
+  SERVER_REALM,
   UPSTREAM_PORT,
   alertText,
+  basicAuthorization,
+  isApiPath,
+  withoutAuthToken,
   parseBasePath,
   parseByteLimit,
   parseAlertPort,
@@ -43,13 +56,16 @@ import {
   resolveListenAddresses,
   parseLoginUrl,
   parsePort,
+  parseRetryDelays,
   parseSessionTitle,
   parseTokenDigest,
   prefixLocation,
+  presentsPassword,
   rewriteCss,
   rewriteHtml,
   rewriteManifest,
   routeRequestUrl,
+  serverPassword,
   tokenMatches,
 } from "./configuration.mjs";
 import { PatchError, patchScript } from "./patch-upstream.mjs";
@@ -113,10 +129,16 @@ function sendJson(response, status, body) {
   response.end(text);
 }
 
-// The basic authentication of OpenCode's server, for the calls of the front
-// process itself; empty where the server has no password.
-function serverAuthorization(password = process.env.OPENCODE_SERVER_PASSWORD) {
-  return password ? `Basic ${Buffer.from(`opencode:${password}`).toString("base64")}` : "";
+const REFUSAL = JSON.stringify({ error: "OpenCode needs its server password: user opencode with HTTP Basic authentication" });
+
+// Whether a request outside OpenCode's API lacks the configured server
+// password. OpenCode 2 serves its page and assets to everybody and guards its
+// API alone; the front process asks for the password on every other path, so
+// the browser asks its user for it when he opens the page and sends it with
+// the requests of the interface, as with OpenCode 1. OpenCode decides on the
+// API itself.
+function lacksPassword(request, url, password) {
+  return Boolean(password) && !isApiPath(pathOf(url)) && !presentsPassword(request.url, request.headers.authorization, password);
 }
 
 // A JSON call of the front process to OpenCode.
@@ -155,33 +177,53 @@ export class AlertError extends Error {
   }
 }
 
+// The pages of sessions the search for the alert session reads at most; one
+// page holds 50 sessions whose title contains the title of the alert session.
+const SESSION_PAGES = 20;
+
+const ok = (status) => status === 200 || status === 201;
+
 // The session that collects the alerts: found again by its title among the
-// sessions of OpenCode, created where none carries it.
-export function alertSession({ host = "127.0.0.1", port = UPSTREAM_PORT, title = "Alerts", authorization = serverAuthorization() } = {}) {
+// sessions of OpenCode that are not archived, created where none carries it.
+// OpenCode 2 lists its sessions at /api/session in pages of
+// { data: [...], cursor: { next } } and takes a message without an answer of
+// the model as a prompt with resume false: the web interface shows it in the
+// session, and it waits in the inbox of the session until a run takes it. A
+// synthetic message would wait there as well, but the web interface does not
+// show it.
+export function alertSession({ host = "127.0.0.1", port = UPSTREAM_PORT, title = "Alerts", authorization }) {
   const target = { host, port, authorization };
   let pending;
   const unreachable = (error) => new AlertError(502, "OpenCode does not answer", error.code || error.message);
   async function find() {
-    const listed = await call(target, "GET", "/session").catch((error) => {
-      throw unreachable(error);
-    });
-    if (listed.status !== 200 || !Array.isArray(listed.json)) {
-      throw new AlertError(502, "OpenCode did not list its sessions", `GET /session answered ${listed.status}: ${listed.raw.slice(0, 200)}`);
+    let own;
+    let query = `search=${encodeURIComponent(title)}&archived=false&limit=50`;
+    for (let page = 0; page < SESSION_PAGES && query; page++) {
+      const path = `/api/session?${query}`;
+      const listed = await call(target, "GET", path).catch((error) => {
+        throw unreachable(error);
+      });
+      if (listed.status !== 200 || !Array.isArray(listed.json?.data)) {
+        throw new AlertError(502, "OpenCode did not list its sessions", `GET ${path} answered ${listed.status}: ${listed.raw.slice(0, 200)}`);
+      }
+      for (const session of listed.json.data) {
+        if (session?.title !== title || session.parentID || typeof session.id !== "string") continue;
+        if (!own || (session.time?.updated ?? 0) > (own.time?.updated ?? 0)) own = session;
+      }
+      const next = listed.json.cursor?.next;
+      query = typeof next === "string" && next ? `cursor=${encodeURIComponent(next)}` : "";
     }
-    const own = listed.json
-      .filter((session) => session?.title === title && !session.parentID)
-      .sort((a, b) => (b.time?.updated ?? 0) - (a.time?.updated ?? 0))[0];
     if (own) return own.id;
-    const created = await call(target, "POST", "/session", { title }).catch((error) => {
+    const created = await call(target, "POST", "/api/session", { title }).catch((error) => {
       throw unreachable(error);
     });
-    if (created.status !== 200 || typeof created.json?.id !== "string") {
-      throw new AlertError(502, "OpenCode did not create the alert session", `POST /session answered ${created.status}: ${created.raw.slice(0, 200)}`);
+    if (!ok(created.status) || typeof created.json?.data?.id !== "string") {
+      throw new AlertError(502, "OpenCode did not create the alert session", `POST /api/session answered ${created.status}: ${created.raw.slice(0, 200)}`);
     }
-    return created.json.id;
+    return created.json.data.id;
   }
   async function post(sessionID, text) {
-    return call(target, "POST", `/session/${encodeURIComponent(sessionID)}/message`, { noReply: true, parts: [{ type: "text", text }] }).catch((error) => {
+    return call(target, "POST", `/api/session/${encodeURIComponent(sessionID)}/prompt`, { text, resume: false }).catch((error) => {
       throw unreachable(error);
     });
   }
@@ -204,10 +246,10 @@ export function alertSession({ host = "127.0.0.1", port = UPSTREAM_PORT, title =
         sessionID = await this.id();
         answer = await post(sessionID, text);
       }
-      if (answer.status !== 200) {
-        throw new AlertError(502, "OpenCode did not take the alert", `POST /session/${sessionID}/message answered ${answer.status}: ${answer.raw.slice(0, 200)}`);
+      if (!ok(answer.status)) {
+        throw new AlertError(502, "OpenCode did not take the alert", `POST /api/session/${sessionID}/prompt answered ${answer.status}: ${answer.raw.slice(0, 200)}`);
       }
-      return { session: sessionID, message: answer.json?.info?.id ?? null };
+      return { session: sessionID, message: answer.json?.data?.id ?? null };
     },
   };
 }
@@ -280,19 +322,34 @@ export function createAlertServer({ alerts, loginUrl = "" }) {
   });
 }
 
+// The headers of a request to OpenCode: with `authorization`, the password of
+// this start replaces whatever the client sent.
+function upstreamHeaders(headers, authorization) {
+  return authorization ? { ...headers, authorization } : headers;
+}
+
+// The address of a request to OpenCode: with `authorization`, without the
+// auth_token of the client, which OpenCode would read first.
+function upstreamPath(url, authorization) {
+  return authorization ? withoutAuthToken(url) : url;
+}
+
 // basePath "" serves at the root; loginUrl "" shows no link; alerts, where
-// given, is { digest, maxBytes, session } and switches the alert relay on.
-export function createFrontServer({ basePath, loginUrl = "", alerts, host = "127.0.0.1", port = UPSTREAM_PORT }) {
+// given, is { digest, maxBytes, session } and switches the alert relay on;
+// authorization, where given, goes to OpenCode on every forwarded request and
+// upgrade in place of the one of the client; password, where given, is the
+// configured server password every request outside the API carries.
+export function createFrontServer({ basePath, loginUrl = "", alerts, authorization, password, host = "127.0.0.1", port = UPSTREAM_PORT }) {
   const upstream = `http://${host}:${port}`;
 
   function forward(request, response, route) {
     const inside = route.kind === "inside";
     // at the root, a page the browser asks for carries the login link
     const page = !basePath && loginUrl && /text\/html/i.test(request.headers.accept ?? "");
-    const headers = forwardedHeaders(request.headers);
+    const headers = upstreamHeaders(forwardedHeaders(request.headers), authorization);
     // an answer the front process adjusts has to arrive as plain text
     if (inside || page) delete headers["accept-encoding"];
-    const proxied = http.request({ host, port, method: request.method, path: route.url, headers }, (answer) => {
+    const proxied = http.request({ host, port, method: request.method, path: upstreamPath(route.url, authorization), headers }, (answer) => {
       const out = answerHeaders(answer, inside, basePath);
       const adjusted = request.method !== "HEAD" && answer.statusCode === 200;
       const found = adjusted && (inside || page) ? kindOf(route.url, answer.headers["content-type"]) : undefined;
@@ -364,6 +421,12 @@ export function createFrontServer({ basePath, loginUrl = "", alerts, host = "127
       serveFile(request, response, "text/css", LOGIN_STYLE);
       return;
     }
+    if (lacksPassword(request, route.url, password)) {
+      request.resume();
+      response.writeHead(401, { "www-authenticate": SERVER_REALM, "content-type": "application/json", "content-length": Buffer.byteLength(REFUSAL) });
+      response.end(REFUSAL);
+      return;
+    }
     forward(request, response, route);
   });
 
@@ -373,8 +436,15 @@ export function createFrontServer({ basePath, loginUrl = "", alerts, host = "127
       socket.end("HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");
       return;
     }
+    if (lacksPassword(request, route.url, password)) {
+      socket.end(
+        `HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: ${SERVER_REALM}\r\nContent-Type: application/json\r\n` +
+          `Content-Length: ${Buffer.byteLength(REFUSAL)}\r\nConnection: close\r\n\r\n${REFUSAL}`,
+      );
+      return;
+    }
     const inside = route.kind === "inside";
-    const proxied = http.request({ host, port, method: request.method, path: route.url, headers: request.headers });
+    const proxied = http.request({ host, port, method: request.method, path: upstreamPath(route.url, authorization), headers: upstreamHeaders(request.headers, authorization) });
     const lines = (answer, drop) => {
       let text = "";
       for (let index = 0; index < answer.rawHeaders.length; index += 2) {
@@ -409,9 +479,22 @@ export function createFrontServer({ basePath, loginUrl = "", alerts, host = "127
   return server;
 }
 
-async function answers(url) {
-  const response = await fetch(url, { signal: AbortSignal.timeout(5000) }).catch(() => undefined);
-  return response !== undefined;
+// Whether OpenCode answers its server information with the password of this
+// start; OpenCode 2 serves it at /api/info.
+async function answers(url, authorization) {
+  const response = await fetch(url, { headers: { authorization }, signal: AbortSignal.timeout(5000) }).catch(() => undefined);
+  return response?.ok === true;
+}
+
+// The environment of OpenCode: the server password under the name OpenCode 2
+// reads, and no second name beside it; with the pauses the front process takes
+// from OPENCODE_RETRY_DELAYS, in milliseconds, the same pauses in seconds for
+// the plugin of the sandbox, also where the setting was unset or blank.
+export function upstreamEnvironment(env, password, retryDelays) {
+  const copy = { ...env, OPENCODE_PASSWORD: password };
+  delete copy.OPENCODE_SERVER_PASSWORD;
+  if (retryDelays) copy.OPENCODE_RETRY_DELAYS = retryDelays.map((ms) => ms / 1000).join(",");
+  return copy;
 }
 
 async function main() {
@@ -425,7 +508,10 @@ async function main() {
   let listenHost;
   let alertHost;
   let listenTimeout;
+  let retryDelays;
+  let password;
   try {
+    password = serverPassword(process.env);
     basePath = parseBasePath(process.env.OPENCODE_BASE_PATH);
     port = parsePort(process.env.OPENCODE_PORT);
     loginUrl = parseLoginUrl(process.env.LITELLM_SUBSCRIPTION_LOGIN_URL);
@@ -436,6 +522,7 @@ async function main() {
     listenHost = parseListenHost(process.env.OPENCODE_LISTEN_HOST);
     alertHost = parseListenHost(process.env.OPENCODE_ALERT_HOST, "OPENCODE_ALERT_HOST");
     listenTimeout = parseListenTimeout(process.env.OPENCODE_LISTEN_TIMEOUT);
+    retryDelays = parseRetryDelays(process.env.OPENCODE_RETRY_DELAYS);
     if (alertPort && !digest) {
       throw new ConfigurationError("OPENCODE_ALERT_PORT is set without OPENCODE_ALERT_TOKEN_SHA256; the alert relay needs the digest of its token");
     }
@@ -448,10 +535,10 @@ async function main() {
     process.exit(1);
   }
 
-  const front = Boolean(basePath || loginUrl || digest || listenHost);
   const [command, ...prefix] = process.argv.length > 2 ? process.argv.slice(2) : ["/usr/local/bin/opencode"];
-  const listen = front ? ["--hostname", "127.0.0.1", "--port", String(UPSTREAM_PORT)] : ["--hostname", "0.0.0.0", "--port", String(port)];
-  const child = spawn(command, [...prefix, "web", ...listen], { stdio: "inherit" });
+  const listen = ["--hostname", "127.0.0.1", "--port", String(UPSTREAM_PORT)];
+  const child = spawn(command, [...prefix, "serve", ...listen], { stdio: "inherit", env: upstreamEnvironment(process.env, password.password, retryDelays) });
+  const authorization = basicAuthorization(password.password);
   let server;
   for (const signal of ["SIGTERM", "SIGINT", "SIGHUP"]) process.on(signal, () => child.kill(signal));
   child.on("error", (error) => {
@@ -462,10 +549,8 @@ async function main() {
     server?.close();
     process.exit(code ?? 128 + (os.constants.signals[signal] ?? 0));
   });
-  if (!front) return;
-
   const deadline = Date.now() + START_TIMEOUT;
-  while (!(await answers(`http://127.0.0.1:${UPSTREAM_PORT}/global/health`))) {
+  while (!(await answers(`http://127.0.0.1:${UPSTREAM_PORT}/api/info`, authorization))) {
     if (Date.now() > deadline) {
       console.error(`opencode: OpenCode did not answer on 127.0.0.1:${UPSTREAM_PORT} within ${START_TIMEOUT / 1000}s`);
       child.kill("SIGTERM");
@@ -473,7 +558,7 @@ async function main() {
     }
     await new Promise((resolve) => setTimeout(resolve, 250));
   }
-  const alerts = digest ? { digest, maxBytes, session: alertSession({ title }) } : undefined;
+  const alerts = digest ? { digest, maxBytes, session: alertSession({ title, authorization }) } : undefined;
   // the addresses of this container in the networks of a name, resolved once;
   // a name that resolves to nothing or into no network stops the start
   const addressesOf = async (name, setting) => {
@@ -494,7 +579,10 @@ async function main() {
   // this container in the networks of OPENCODE_ALERT_HOST alone
   const addresses = listenHost ? [...new Set([...(await addressesOf(listenHost, "OPENCODE_LISTEN_HOST")), "127.0.0.1"])] : ["0.0.0.0"];
   const alertAddresses = alertHost ? await addressesOf(alertHost, "OPENCODE_ALERT_HOST") : ["0.0.0.0"];
-  const servers = addresses.map(() => createFrontServer({ basePath, loginUrl, alerts: alertPort ? undefined : alerts }));
+  // without a configured server password, the password of this start goes on
+  // every forwarded request; with one, every client presents it
+  const guard = password.required ? { password: password.password } : { authorization };
+  const servers = addresses.map(() => createFrontServer({ basePath, loginUrl, alerts: alertPort ? undefined : alerts, ...guard }));
   const alertServers = alertPort ? alertAddresses.map(() => createAlertServer({ alerts, loginUrl })) : [];
   server = { close: () => [...servers, ...alertServers].forEach((each) => each.close()) };
   const opened = (each, what) =>
@@ -506,27 +594,27 @@ async function main() {
   servers.forEach((each, index) => opened(each, `port ${port} on ${addresses[index]}`).listen(port, addresses[index]));
   const where = listenHost ? ` on ${addresses.join(", ")}` : "";
   console.log(basePath ? `opencode: serving below ${basePath}/ on port ${port}${where}` : `opencode: serving at the root on port ${port}${where}`);
+  console.log(password.required ? "opencode: clients need the server password" : "opencode: no server password is configured; the port is open to whoever reaches it");
   if (loginUrl) console.log(`opencode: the web interface links to the subscription login ${loginUrl}`);
   alertServers.forEach((each, index) => opened(each, `the alert port ${alertPort} on ${alertAddresses[index]}`).listen(alertPort, alertAddresses[index]));
   if (alertHost) console.log(`opencode: the alert port ${alertPort} answers on ${alertAddresses.join(", ")}`);
-  if (alerts) await prepareAlertSession(alerts.session, alertPort ? `port ${alertPort}${ALERT_PATH}` : `${basePath}${ALERT_PATH}`);
+  if (alerts) await prepareAlertSession(alerts.session, alertPort ? `port ${alertPort}${ALERT_PATH}` : `${basePath}${ALERT_PATH}`, retryDelays);
 }
 
-// The alert session exists from the start. OpenCode answers its health check
-// before its first session request, which loads the project and its plugins
+// The alert session exists from the start. OpenCode answers its server
+// information before its first session request, which loads the project and its plugins
 // and took longer than the 30s of one call in the end-to-end stack; so the
-// search repeats until OpenCode answers, after the delays of ALERT_RETRY_DELAYS
-// and then every minute. An alert in between waits for the same search.
-export const ALERT_RETRY_DELAYS = [1000, 2000, 5000, 10000, 30000];
-
-export async function prepareAlertSession(session, path, delays = ALERT_RETRY_DELAYS, last = 60000) {
+// search repeats until OpenCode answers, after the pauses of
+// OPENCODE_RETRY_DELAYS in milliseconds, the last one repeating. An alert in
+// between waits for the same search.
+export async function prepareAlertSession(session, path, delays) {
   for (let attempt = 0; ; attempt++) {
     try {
       const id = await session.id();
       console.log(`opencode: alerts on ${path} go to the session ${id} «${session.title}»`);
       return id;
     } catch (error) {
-      const wait = delays[attempt] ?? last;
+      const wait = delays[Math.min(attempt, delays.length - 1)];
       console.error(`opencode: the alert session «${session.title}» is not ready, next try in ${wait / 1000}s: ${error.message}: ${error.detail ?? ""}`);
       await new Promise((resolve) => setTimeout(resolve, wait));
     }

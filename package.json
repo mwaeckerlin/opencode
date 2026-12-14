@@ -1,6 +1,6 @@
 {
   "name": "@mwaeckerlin/opencode",
-  "version": "1.0.6",
+  "version": "1.0.7",
   "description": "OpenCode coding agent as Docker images: a sandbox without secrets and a gateway that holds the keys",
   "type": "module",
   "imports": {
@@ -20,9 +20,18 @@
     "test:unit": "node --test --test-concurrency=2 --test-timeout=30000 gateway/*.test.mjs base-path/*.test.mjs plugin/*.test.mjs lib/*.test.mjs",
     "test:run-all": "bash tests/run-all-contract.sh",
     "test:ownership": "bash tests/stack-ownership.sh",
-    "test:image": "bash tests/images.sh run image-contract gateway",
+    "test:image": "bash tests/images.sh run image-contract gateway; status=$?; bash tests/images.sh run sandbox-contract sandbox && exit $status",
     "test:audit": "bash tests/audit.sh",
     "test:e2e": "bash tests/run-e2e.sh",
-    "test:oidc": "bash tests/run-oidc-e2e.sh"
+    "test:oidc": "bash tests/run-all.sh --from oidc-reverse-proxy --to oidc-traefik",
+    "test:oidc-reverse-proxy": "bash tests/run-oidc-e2e.sh reverse-proxy",
+    "test:oidc-traefik": "bash tests/run-oidc-e2e.sh traefik",
+    "test:contracts": "E2E_IMAGE=${E2E_IMAGE:-mwaeckerlin/opencode} OPENCODE_TEST_DEADLINE=$(($(date +%s) + 750)) timeout -k 80 840 bash tests/run-all.sh --to image",
+    "test:e2e:image": "E2E_IMAGE=${E2E_IMAGE:-mwaeckerlin/opencode} bash tests/run-all.sh --from e2e --to e2e",
+    "test:oidc:image": "E2E_IMAGE=${E2E_IMAGE:-mwaeckerlin/opencode} bash tests/run-all.sh --from oidc-reverse-proxy --to oidc-traefik",
+    "test:oidc-reverse-proxy:image": "E2E_IMAGE=${E2E_IMAGE:-mwaeckerlin/opencode} bash tests/run-all.sh --from oidc-reverse-proxy --to oidc-reverse-proxy",
+    "test:oidc-traefik:image": "E2E_IMAGE=${E2E_IMAGE:-mwaeckerlin/opencode} bash tests/run-all.sh --from oidc-traefik --to oidc-traefik",
+    "test:ci-ranges": "bash tests/ci-ranges.sh",
+    "measure:builds": "bash tests/measure-builds.sh"
   }
 }

@@ -9,7 +9,9 @@
 set -uo pipefail
 cd "$(dirname "$0")/.."
 
-GROUPS_IN_ORDER=(docs compose unit run-all ownership image e2e oidc)
+# the OIDC tests run as two groups, one per front end, so each fits a pipeline
+# job of its own
+GROUPS_IN_ORDER=(docs compose unit run-all ownership image e2e oidc-reverse-proxy oidc-traefik)
 FROM="${GROUPS_IN_ORDER[0]}"
 TO="${GROUPS_IN_ORDER[-1]}"
 # value <option> <number of arguments left>: an option without its group stops the run
@@ -43,9 +45,22 @@ if [[ ${FIRST} -gt ${LAST} ]]; then
 fi
 
 FAILED=()
+# an INT or TERM, such as the one of `timeout` around a range, reaches the
+# group that runs as well; the driver starts no further group after it
+STOPPED=""
+trap 'STOPPED=130' INT
+trap 'STOPPED=143' TERM
 for group in "${GROUPS_IN_ORDER[@]:${FIRST}:$((LAST - FIRST + 1))}"; do
     echo "==> npm run test:${group}"
+    started=${SECONDS}
     npm run --silent "test:${group}" || FAILED+=("test:${group}")
+    if [[ -n "${STOPPED}" ]]; then
+        echo "==> test:${group} was interrupted, so no further group runs"
+        exit "${STOPPED}"
+    fi
+    # the duration of each group, from which the ranges of the pipeline are cut
+    took=$((SECONDS - started))
+    printf '==> test:%s took %d:%02d\n' "${group}" $((took / 60)) $((took % 60))
 done
 if [[ ${#FAILED[@]} -gt 0 ]]; then
     echo "==> red: ${FAILED[*]}"

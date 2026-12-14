@@ -1,11 +1,9 @@
 // Settings of the front process and the helpers it uses on every request:
-// the base path, the link to the login page of the LiteLLM subscriptions, and
-// the alert relay.
+// the server password, the base path, the link to the login page of the
+// LiteLLM subscriptions, and the alert relay.
 //
-// serve.mjs, the front process of the image when OPENCODE_BASE_PATH,
-// LITELLM_SUBSCRIPTION_LOGIN_URL or OPENCODE_ALERT_TOKEN_SHA256 is set, checks
-// the settings once at start. Without any of them the image starts OpenCode
-// directly, as before.
+// serve.mjs, the front process of the image, checks the settings once at
+// start.
 import crypto from "node:crypto";
 import * as listenHost from "#listen-addresses";
 
@@ -30,7 +28,82 @@ export const KEEP_URL = "data-opencode-keep-url";
 // The path of the alert relay, at the root and below the base path.
 export const ALERT_PATH = "/alert";
 
+// The only user name OpenCode's server accepts.
+export const SERVER_USER = "opencode";
+
 export class ConfigurationError extends Error {}
+
+// The password of OpenCode's server. OpenCode 2 always asks for one and makes
+// up a random one at every start where none is given. With
+// OPENCODE_SERVER_PASSWORD (filled by the entrypoint from
+// OPENCODE_SERVER_PASSWORD_FILE) or OPENCODE_PASSWORD, the name OpenCode 2
+// reads, every client needs it ("required"). Without either, the front process
+// takes a random password of this start, hands it to OpenCode and adds it to
+// every request it forwards, so the port is open as without a password.
+export function serverPassword(env, random = () => crypto.randomBytes(32).toString("base64url")) {
+  const configured = env.OPENCODE_SERVER_PASSWORD ?? "";
+  const named = env.OPENCODE_PASSWORD ?? "";
+  if (configured && named) {
+    throw new ConfigurationError("OPENCODE_SERVER_PASSWORD and OPENCODE_PASSWORD are both set; set one of them");
+  }
+  const password = configured || named;
+  return password ? { password, required: true } : { password: random(), required: false };
+}
+
+// The HTTP Basic authentication of OpenCode's server.
+export function basicAuthorization(password) {
+  return `Basic ${Buffer.from(`${SERVER_USER}:${password}`, "utf8").toString("base64")}`;
+}
+
+// The challenge of OpenCode's server, which the front process repeats.
+export const SERVER_REALM = 'Basic realm="Secure Area"';
+
+// The paths of OpenCode's API, which OpenCode itself guards with the server
+// password in every form it accepts. A path with a `.` or `..` segment, a
+// backslash or an encoded `.`, `/` or `\` counts as none, since a server that
+// resolves it could land outside the API; such a request needs the password
+// at the front process like every other path.
+export function isApiPath(path) {
+  if (/(^|\/)\.\.?(\/|$)|\\|%2e|%2f|%5c/i.test(path)) return false;
+  return path === "/api" || path.startsWith("/api/");
+}
+
+// The address of a request without the query parameter auth_token, for the
+// front process that puts the password of its start on every request in its
+// place: OpenCode reads auth_token before the Authorization header, so a stale
+// token of the browser would otherwise be refused.
+export function withoutAuthToken(url) {
+  const query = url.indexOf("?");
+  if (query < 0) return url;
+  const hash = url.indexOf("#", query);
+  const search = url.slice(query + 1, hash < 0 ? undefined : hash);
+  const name = (pair) => {
+    const raw = pair.split("=")[0].replace(/\+/g, " ");
+    try {
+      return decodeURIComponent(raw);
+    } catch {
+      return raw;
+    }
+  };
+  const kept = search.split("&").filter((pair) => name(pair) !== "auth_token");
+  if (kept.length === search.split("&").length) return url;
+  return url.slice(0, query) + (kept.length ? `?${kept.join("&")}` : "") + (hash < 0 ? "" : url.slice(hash));
+}
+
+// Whether a request carries the server password in a form OpenCode 2 accepts
+// and the front process can check: the query parameter auth_token, which
+// OpenCode reads first, or else HTTP Basic authentication, both the base64
+// text of opencode:<password>; user and password are compared in the same
+// time for every value.
+export function presentsPassword(url, authorization, password) {
+  const query = typeof url === "string" ? url.indexOf("?") : -1;
+  let encoded = query >= 0 ? new URLSearchParams(url.slice(query + 1).split("#")[0]).get("auth_token") || undefined : undefined;
+  encoded ??= /^Basic\s+(\S+)\s*$/i.exec(authorization ?? "")?.[1];
+  if (!encoded) return false;
+  const digest = (value) => crypto.createHash("sha256").update(value, "utf8").digest();
+  const given = Buffer.from(encoded, "base64").toString("utf8");
+  return crypto.timingSafeEqual(digest(given), digest(`${SERVER_USER}:${password}`));
+}
 
 // OPENCODE_BASE_PATH: "" for the root, otherwise "/segment[/segment...]"
 // without a trailing slash.
@@ -62,7 +135,7 @@ export function parsePort(value) {
   }
   if (port === UPSTREAM_PORT) {
     throw new ConfigurationError(
-      `OPENCODE_PORT is ${port}, the port OpenCode itself listens on behind OPENCODE_BASE_PATH; choose another port`,
+      `OPENCODE_PORT is ${port}, the port OpenCode itself listens on behind the front process; choose another port`,
     );
   }
   return port;
@@ -180,6 +253,29 @@ export function parseByteLimit(value) {
     throw new ConfigurationError(`OPENCODE_ALERT_MAX_BYTES is ${JSON.stringify(value)}; it must be a number of bytes from 1`);
   }
   return bytes;
+}
+
+// OPENCODE_RETRY_DELAYS: the pauses before the front process searches the
+// alert session again and before the plugin of the sandbox subscribes again to
+// the events of OpenCode, in seconds separated by commas; the last one repeats.
+// The front process hands the pauses it takes to OpenCode, where
+// plugin/subscription-login.js reads them. The default stands here and in the
+// image (Dockerfile.sandbox): here, because the front process starts without
+// any setting, as every setting of this file has its default in code, which
+// the test «without any setting the front process serves OpenCode at the root»
+// pins; in the image, because the commands of OpenCode that start without the
+// front process, such as `/entrypoint.sh run`, give the plugin no other value.
+export const DEFAULT_RETRY_DELAYS = "1,2,5,10,30,60";
+
+export function parseRetryDelays(value) {
+  const raw = (value ?? "").trim();
+  const entries = (raw === "" ? DEFAULT_RETRY_DELAYS : raw).split(",").map((each) => each.trim());
+  if (!entries.every((each) => /^\d{1,5}$/.test(each) && Number(each) >= 1)) {
+    throw new ConfigurationError(
+      `OPENCODE_RETRY_DELAYS is ${JSON.stringify(value)}; it must be seconds from 1 to 99999 separated by commas, such as ${DEFAULT_RETRY_DELAYS}`,
+    );
+  }
+  return entries.map((each) => Number(each) * 1000);
 }
 
 // Whether the bearer token of an Authorization header has the configured

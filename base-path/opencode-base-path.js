@@ -3,8 +3,8 @@
 // at <base path>/opencode-base-path.js, which gives the script its base path.
 //
 // The interface addresses its server through the origin of the page
-// (`location.origin + "/session"`, `/global/event`, `/pty/…`) and names
-// workers and pictures root-absolute (`/assets/…`). This script puts the base
+// (`location.origin + "/api/session"`, `/api/event`, `/api/pty/…`) and names
+// workers and pictures root-absolute (`/_assets/…`, `/icons/…`). This script puts the base
 // path in front of every root-absolute URL of this origin the page requests:
 // fetch, XMLHttpRequest, WebSocket, EventSource, workers, the service worker,
 // window.open, sendBeacon, the history, the src, href and action of every

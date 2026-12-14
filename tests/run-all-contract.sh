@@ -2,15 +2,16 @@
 # Contract of tests/run-all.sh, through its command line with a fake `npm`
 # first in PATH that records the groups it is asked to run: the groups and
 # their order, --list, the inclusive range of --from and --to, the run going on
-# after a red group, the failing status at the end, and an option without its
-# group, which stops with status 2. Every call has a time limit, so a runner
-# that loops fails the case instead of holding the suite.
+# after a red group, the failing status at the end, a TERM while a group runs,
+# which starts no further group, and an option without its group, which stops
+# with status 2. Every call has a time limit, so a runner that loops fails the
+# case instead of holding the suite.
 #
 # Usage: tests/run-all-contract.sh
 
 set -uo pipefail
 ROOT="$(dirname "$(dirname "$(realpath "$0")")")"
-GROUPS_EXPECTED="docs compose unit run-all ownership image e2e oidc"
+GROUPS_EXPECTED="docs compose unit run-all ownership image e2e oidc-reverse-proxy oidc-traefik"
 # far above the fraction of a second a call takes, far below a hang
 LIMIT=20
 
@@ -28,6 +29,8 @@ cat > "${WORK}/bin/npm" << 'FAKE'
 #!/usr/bin/env bash
 group="${*: -1}"
 echo "${group#test:}" >> "${FAKE_NPM_LOG}"
+# the group of FAKE_NPM_HANG waits until a signal ends it
+[[ "${FAKE_NPM_HANG:-}" == "${group#test:}" ]] && sleep 30
 [[ " ${FAKE_NPM_RED:-} " == *" ${group#test:} "* ]] && exit 1
 exit 0
 FAKE
@@ -48,7 +51,7 @@ echo "==> Contract: tests/run-all.sh"
 
 # an option as the last argument, without its group, stops with status 2 and
 # runs no group; 124 is the status of timeout for a runner that loops
-for arguments in "--from" "--to" "--from docs --to" "--to oidc --from"; do
+for arguments in "--from" "--to" "--from docs --to" "--to oidc-traefik --from"; do
     read -r -a list <<< "${arguments}"
     _run_all "" "${list[@]}"
     option="${list[-1]}"
@@ -88,7 +91,20 @@ else
     _fail "red_groups_do_not_stop_the_run_and_fail_it_at_the_end" "exit ${STATUS}, groups run «${RAN}»: $(tail -c 300 <<< "${OUTPUT}")"
 fi
 
-for arguments in "--from nope" "--from oidc --to docs" "--unknown"; do
+# a TERM to the process group while a group runs, from `timeout` around the
+# range as in `npm run test:contracts`, starts no further group and ends the
+# driver with 143; --preserve-status passes on the status of the driver
+: > "${FAKE_NPM_LOG}"
+OUTPUT=$(FAKE_NPM_HANG=unit timeout --preserve-status -k "${LIMIT}" 3 bash "${ROOT}/tests/run-all.sh" --from docs --to image 2>&1)
+STATUS=$?
+RAN=$(paste -sd ' ' "${FAKE_NPM_LOG}")
+if [[ ${STATUS} -eq 143 && "${RAN}" == "docs compose unit" && "${OUTPUT}" == *"test:unit was interrupted, so no further group runs"* ]]; then
+    _pass "term_during_a_group_starts_no_further_group_and_exits_143"
+else
+    _fail "term_during_a_group_starts_no_further_group_and_exits_143" "exit ${STATUS}, groups run «${RAN}»: $(tail -c 300 <<< "${OUTPUT}")"
+fi
+
+for arguments in "--from nope" "--from oidc-traefik --to docs" "--unknown"; do
     read -r -a list <<< "${arguments}"
     _run_all "" "${list[@]}"
     if [[ ${STATUS} -eq 2 && -z "${RAN}" ]]; then

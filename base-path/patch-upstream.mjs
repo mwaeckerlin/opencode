@@ -19,6 +19,7 @@
 //
 //   patch-upstream.mjs verify   in the image build
 import { spawn } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
@@ -31,18 +32,20 @@ export class PatchError extends Error {}
 
 const NAME = "[\\w$]+";
 
-// Solid Router's factory of every router component:
-//   const{base:n}=t,r=Yl(()=>t.children),i=E(()=>ej(r(),t.base||""))
+// Solid Router's factory of every router component, as OpenCode 2 minifies it:
+//   let{base:n}=t,r=D(()=>t.children),i=N(()=>ut(r(),t.base||``))
 // becomes
-//   const{base:n=globalThis.__opencodeBasePath}=t,r=Yl(()=>t.children),i=E(()=>ej(r(),n||""))
-// so the routes and every navigation lie below the base path.
+//   let{base:n=globalThis.__opencodeBasePath}=t,r=D(()=>t.children),i=N(()=>ut(r(),n||``))
+// so the routes and every navigation lie below the base path. The pattern
+// accepts `const` or `let` and any of the three quotes of the empty string,
+// which minifiers choose differently from release to release.
 export const ROUTER = {
   name: "the router factory of Solid Router",
   pattern: new RegExp(
-    `const\\{base:(${NAME})\\}=(${NAME}),(${NAME})=(${NAME})\\(\\(\\)=>\\2\\.children\\),(${NAME})=(${NAME})\\(\\(\\)=>(${NAME})\\(\\3\\(\\),\\2\\.base\\|\\|""\\)\\)`,
+    `(const|let)\\{base:(${NAME})\\}=(${NAME}),(${NAME})=(${NAME})\\(\\(\\)=>\\3\\.children\\),(${NAME})=(${NAME})\\(\\(\\)=>(${NAME})\\(\\4\\(\\),\\3\\.base\\|\\|(""|''|\`\`)\\)\\)`,
     "g",
   ),
-  replacement: 'const{base:$1=globalThis.__opencodeBasePath}=$2,$3=$4(()=>$2.children),$5=$6(()=>$7($3(),$1||""))',
+  replacement: "$1{base:$2=globalThis.__opencodeBasePath}=$3,$4=$5(()=>$3.children),$6=$7(()=>$8($4(),$2||$9))",
 };
 
 // How often a script carries the code the patch replaces.
@@ -116,8 +119,14 @@ async function readInterface(command) {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "opencode-verify-"));
   const port = await freePort();
   const env = { ...process.env, HOME: home, XDG_DATA_HOME: `${home}/data`, XDG_CONFIG_HOME: `${home}/config`, XDG_CACHE_HOME: `${home}/cache`, XDG_STATE_HOME: `${home}/state` };
+  // the configuration directory of the image belongs to its user, and what
+  // this run of root would write there stays in the temporary home
+  env.OPENCODE_CONFIG_DIR = `${home}/opencode-config`;
   delete env.OPENCODE_GATEWAY_URL;
   delete env.OPENCODE_SERVER_PASSWORD;
+  // OpenCode 2 serves its page and assets without a password; a password of
+  // this run keeps it from making one up and printing it
+  env.OPENCODE_PASSWORD = crypto.randomBytes(32).toString("base64url");
   const child = spawn(command, ["serve", "--hostname", "127.0.0.1", "--port", String(port)], { env, stdio: ["ignore", "pipe", "pipe"] });
   let output = "";
   child.stdout.on("data", (chunk) => (output += chunk));
